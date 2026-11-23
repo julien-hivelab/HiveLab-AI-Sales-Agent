@@ -124,12 +124,24 @@ fichier; `--limit` borne les lignes traitées.
 .\backend\.venv\Scripts\python.exe backend\manage.py discover_prospects --campaign odoo retail industry --region wallonia brussels --limit 50 --dry-run
 ```
 
-La recherche web simulée produit des résultats non vérifiés et conserve leur
-provenance; elle ne crée pas d'entreprise ni de signal. L'enrichissement n'accède
-qu'aux pages permises par la configuration et les garde-fous HTTP/SSRF. La
-détection déterministe transforme les faits exploitables en signaux avec extrait,
-règle, source et statut de vérification. Une URL valide ou un extrait de résultat
-de recherche ne constitue pas à lui seul une preuve vérifiée.
+La recherche web simulée produit des résultats non vérifiés, conservés comme
+candidats traçables; elle ne crée pas d'entreprise ni de signal. Consultez et
+traitez les candidats dans Django Admin (`/admin/discovery/discoverycandidate/`).
+Ils peuvent être acceptés, rejetés ou marqués ambigus. L'acceptation réutilise un
+rapprochement fiable ou crée une entreprise seulement après action humaine.
+L'enrichissement n'accède qu'aux pages permises par la configuration et les
+garde-fous HTTP/SSRF. La détection déterministe transforme les faits exploitables
+en signaux avec extrait, règle, source et statut de vérification. Une URL valide
+ou un extrait de résultat de recherche ne constitue pas à lui seul une preuve
+vérifiée.
+
+La limite pilote côté serveur est de 36 tentatives Brave, 30 candidats retenus et
+30 pages d'enrichissement par AgentRun. Les compteurs persistants empêchent les
+redélivrances et traitements concurrents de dépasser ces plafonds. Brave reste
+désactivé; `BRAVE_SEARCH_RESULT_RETENTION_DAYS=0` interdit la conservation de
+résultats Brave. Ne configurer une durée positive qu'après validation des termes
+du compte. Les candidats expirés sont masqués dans l'Admin; vérifier puis exécuter
+`purge_expired_discovery_candidates` selon la politique de conservation approuvée.
 
 ## Lancer et suivre un AgentRun
 

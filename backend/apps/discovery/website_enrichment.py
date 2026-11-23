@@ -459,6 +459,7 @@ class CompanyEnrichmentService:
         max_pages_per_domain: int | None = None,
         simulation: bool = False,
         dry_run: bool = False,
+        page_budget_callback: Callable[[], None] | None = None,
     ) -> CompanyEnrichmentReport:
         if simulation and (
             client is None or not getattr(client, "is_simulated", False)
@@ -591,6 +592,8 @@ class CompanyEnrichmentService:
 
                 page_counts[domain] += 1
                 stats["pages_attempted"] = int(stats["pages_attempted"]) + 1
+                if page_budget_callback is not None:
+                    page_budget_callback()
                 try:
                     response = client.get(
                         requested_url,

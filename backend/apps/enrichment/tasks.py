@@ -6,6 +6,7 @@ from typing import Any
 
 from celery import chord, group
 from celery.exceptions import Ignore, SoftTimeLimitExceeded
+from django.conf import settings
 from django.db import OperationalError
 
 from apps.audit.models import AgentRun
@@ -26,6 +27,10 @@ from apps.audit.orchestration import (
 )
 from apps.campaigns.models import Campaign
 from apps.companies.models import Company
+from apps.discovery.candidates import persist_search_candidates
+from apps.discovery.pilot_limits import (
+    reserve_enrichment_page,
+)
 from apps.discovery.providers import SimulatedWebSearchProvider
 from apps.discovery.schemas import DiscoveryRegion
 from apps.discovery.web_search import WebSearchService, create_web_search_provider
@@ -55,17 +60,67 @@ def search_campaigns_task(self: OrchestrationTask, run_id: str) -> dict[str, obj
         provider = (
             SimulatedWebSearchProvider() if simulate else create_web_search_provider()
         )
+        provider_name = getattr(
+            provider,
+            "provider_name",
+            type(provider).__name__,
+        )
+        if provider_name == "brave" and settings.BRAVE_SEARCH_RESULT_RETENTION_DAYS < 1:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                close()
+            raise PermanentTaskError(
+                "Brave result retention must be explicitly configured before search."
+            )
         try:
+            request_limit = None
+            query_limit = None
+            if provider_name == "brave":
+                request_limit = min(
+                    settings.WEB_SEARCH_MAX_REQUESTS,
+                    settings.DISCOVERY_PILOT_MAX_BRAVE_REQUESTS,
+                )
+                query_limit = min(
+                    settings.WEB_SEARCH_MAX_QUERIES,
+                    settings.DISCOVERY_PILOT_MAX_BRAVE_REQUESTS,
+                )
             report = WebSearchService().search(
                 campaign_segments=campaigns,
                 regions=regions,
                 provider=provider,
+                max_queries=query_limit,
+                max_requests=request_limit,
+                max_results=min(
+                    settings.WEB_SEARCH_MAX_RESULTS,
+                    settings.DISCOVERY_PILOT_MAX_CANDIDATES,
+                ),
+                agent_run=run,
+            )
+            candidate_counts = (
+                persist_search_candidates(agent_run=run, results=report.results)
+                if not input_data.get("dry_run")
+                else {"created": 0, "duplicates": 0, "limit_reached": 0}
             )
         finally:
             close = getattr(provider, "close", None)
             if callable(close):
                 close()
         warnings = []
+        if report.stats.get("queries_skipped_by_limit"):
+            warnings.append(
+                "Brave query limit reached; remaining queries were not selected."
+            )
+        if report.stats.get("request_limit_reached"):
+            warnings.append("Brave request limit reached; remaining requests stopped.")
+        if report.stats.get("result_limit_reached"):
+            warnings.append(
+                "Web search result limit reached; remaining results stopped."
+            )
+        if candidate_counts["limit_reached"]:
+            warnings.append(
+                "Candidate retention limit reached; remaining candidates "
+                "were not saved."
+            )
         for error in report.stats.get("errors", []):
             if not isinstance(error, dict):
                 continue
@@ -102,6 +157,11 @@ def search_campaigns_task(self: OrchestrationTask, run_id: str) -> dict[str, obj
                 name: value
                 for name, value in stats.items()
                 if isinstance(value, int) and not isinstance(value, bool)
+            }
+            | {
+                "candidates_created": candidate_counts["created"],
+                "candidate_duplicates": candidate_counts["duplicates"],
+                "candidate_limit_reached": candidate_counts["limit_reached"],
             },
             "warnings": warnings,
         }
@@ -144,6 +204,7 @@ def enrich_company_task(
             [company],
             client=client,
             simulation=simulation,
+            page_budget_callback=lambda: reserve_enrichment_page(run),
         )
         warnings = []
         for error in report.errors:

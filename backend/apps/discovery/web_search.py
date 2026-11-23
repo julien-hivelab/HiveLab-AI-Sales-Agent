@@ -4,8 +4,10 @@ from urllib.parse import urlsplit, urlunsplit
 
 from django.conf import settings
 
+from apps.audit.models import AgentRun
 from apps.campaigns.models import Campaign
 from apps.discovery.brave_search import BraveSearchProvider
+from apps.discovery.pilot_limits import BudgetedBraveSearchProvider, PilotLimitReached
 from apps.discovery.providers import (
     SimulatedWebSearchProvider,
     WebSearchProvider,
@@ -77,6 +79,7 @@ class WebSearchService:
         max_requests: int | None = None,
         max_results: int | None = None,
         page_size: int | None = None,
+        agent_run: AgentRun | None = None,
     ) -> WebSearchReport:
         if not campaign_segments:
             raise WebSearchError("At least one campaign is required.")
@@ -101,6 +104,22 @@ class WebSearchService:
         ):
             if value < 1:
                 raise WebSearchConfigurationError(f"{name} must be positive.")
+        if (
+            provider is None
+            and settings.WEB_SEARCH_PROVIDER == "brave"
+            and agent_run is None
+        ):
+            raise WebSearchConfigurationError(
+                "A Brave search requires an AgentRun for pilot quota tracking."
+            )
+        if (
+            provider is None
+            and settings.WEB_SEARCH_PROVIDER == "brave"
+            and settings.BRAVE_SEARCH_RESULT_RETENTION_DAYS < 1
+        ):
+            raise WebSearchConfigurationError(
+                "Brave result retention must be explicitly configured before search."
+            )
 
         campaigns = {
             campaign.segment: campaign
@@ -137,7 +156,6 @@ class WebSearchService:
             excluded_keywords[segment] = config.exclude_keywords
 
         queries = list(query_index.values())
-        selected_queries = queries[:max_queries]
         provider_instance = (
             provider if provider is not None else create_web_search_provider()
         )
@@ -145,6 +163,38 @@ class WebSearchService:
         provider_name = getattr(
             provider_instance, "provider_name", type(provider_instance).__name__
         )
+        if provider_name == "brave":
+            if not settings.WEB_SEARCH_ENABLED:
+                raise WebSearchConfigurationError(
+                    "Brave Search is disabled; set WEB_SEARCH_ENABLED=true explicitly."
+                )
+            if settings.BRAVE_SEARCH_RESULT_RETENTION_DAYS < 1:
+                raise WebSearchConfigurationError(
+                    "Brave result retention must be explicitly configured "
+                    "before search."
+                )
+            if agent_run is None:
+                raise WebSearchConfigurationError(
+                    "A Brave search requires an AgentRun for pilot quota tracking."
+                )
+            if not isinstance(provider_instance, BudgetedBraveSearchProvider):
+                provider_instance = BudgetedBraveSearchProvider(
+                    provider_instance,
+                    agent_run,
+                )
+            max_queries = min(
+                max_queries,
+                settings.DISCOVERY_PILOT_MAX_BRAVE_REQUESTS,
+            )
+            max_requests = min(
+                max_requests,
+                settings.DISCOVERY_PILOT_MAX_BRAVE_REQUESTS,
+            )
+            max_results = min(
+                max_results,
+                settings.DISCOVERY_PILOT_MAX_CANDIDATES,
+            )
+        selected_queries = queries[:max_queries]
         stats: dict[str, object] = {
             "provider": provider_name,
             "campaigns": list(dict.fromkeys(campaign_segments)),
@@ -191,6 +241,11 @@ class WebSearchService:
                             limit=request_limit,
                             cursor=cursor,
                         )
+                    except PilotLimitReached:
+                        stats["requests"] = requests_made
+                        stats["request_limit_reached"] = True
+                        stop_search = True
+                        break
                     except WebSearchProviderError as exc:
                         stats["failed_requests"] = int(stats["failed_requests"]) + 1
                         self._record_error(stats, query, exc)

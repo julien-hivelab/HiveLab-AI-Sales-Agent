@@ -1,8 +1,13 @@
 import uuid
 
+from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
 from django.db import models
 
+from apps.audit.models import AgentRun
+from apps.campaigns.models import Campaign
+from apps.companies.enterprise_number import normalize_enterprise_number
 from apps.companies.models import Company
 
 
@@ -51,6 +56,158 @@ class SourceRecord(models.Model):
             )
         ]
         ordering = ["-retrieved_at"]
+
+
+class DiscoveryCandidate(models.Model):
+    class ReviewStatus(models.TextChoices):
+        PENDING = "pending", "Pending"
+        ACCEPTED = "accepted", "Accepted"
+        REJECTED = "rejected", "Rejected"
+        AMBIGUOUS = "ambiguous", "Ambiguous"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    agent_run = models.ForeignKey(
+        AgentRun,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="discovery_candidates",
+    )
+    campaign = models.ForeignKey(
+        Campaign,
+        on_delete=models.PROTECT,
+        related_name="discovery_candidates",
+    )
+    source_key = models.CharField(max_length=100)
+    source_external_id = models.CharField(max_length=255, blank=True)
+    source_url = models.URLField(max_length=1000)
+    source_domain = models.CharField(max_length=253, blank=True, db_index=True)
+    title = models.CharField(max_length=500)
+    excerpt = models.TextField(blank=True)
+    proposed_name = models.CharField(max_length=255, blank=True)
+    proposed_enterprise_number = models.CharField(max_length=10, blank=True)
+    proposed_location = models.CharField(max_length=100, blank=True)
+    proposed_company_domain = models.CharField(max_length=253, blank=True)
+    query = models.CharField(max_length=500)
+    region = models.CharField(max_length=20, blank=True)
+    language = models.CharField(max_length=5, blank=True)
+    discovered_at = models.DateTimeField()
+    retention_expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    review_status = models.CharField(
+        max_length=12,
+        choices=ReviewStatus.choices,
+        default=ReviewStatus.PENDING,
+        db_index=True,
+    )
+    matched_company = models.ForeignKey(
+        Company,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="discovery_candidates",
+    )
+    match_reason = models.TextField(blank=True)
+    provenance_metadata = models.JSONField(default=dict, blank=True)
+    fingerprint = models.CharField(max_length=64, unique=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reviewed_discovery_candidates",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["review_status", "-discovered_at", "id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    review_status__in=["pending", "accepted", "rejected", "ambiguous"]
+                ),
+                name="candidate_valid_review_status",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(proposed_enterprise_number="")
+                | models.Q(proposed_enterprise_number__regex=r"^[0-9]{10}$"),
+                name="candidate_bce_canonical",
+            ),
+            models.CheckConstraint(
+                condition=~models.Q(review_status="accepted")
+                | models.Q(matched_company__isnull=False),
+                name="accepted_candidate_has_company",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["campaign", "review_status", "-discovered_at"],
+                name="candidate_campaign_review_idx",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return self.proposed_name or self.title
+
+    def clean(self) -> None:
+        super().clean()
+        if self.proposed_enterprise_number:
+            try:
+                self.proposed_enterprise_number = normalize_enterprise_number(
+                    self.proposed_enterprise_number
+                )
+            except ValidationError as exc:
+                raise ValidationError(
+                    {"proposed_enterprise_number": exc.messages}
+                ) from exc
+
+
+class DiscoveryPilotUsage(models.Model):
+    agent_run = models.OneToOneField(
+        AgentRun,
+        on_delete=models.CASCADE,
+        related_name="discovery_pilot_usage",
+    )
+    request_attempts = models.PositiveIntegerField(default=0)
+    candidates_retained = models.PositiveIntegerField(default=0)
+    enrichment_pages_attempted = models.PositiveIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self) -> str:
+        return f"Discovery pilot usage for {self.agent_run_id}"
+
+
+class BraveRequestAttempt(models.Model):
+    class Status(models.TextChoices):
+        STARTED = "started", "Started"
+        COMPLETED = "completed", "Completed"
+        FAILED = "failed", "Failed"
+
+    usage = models.ForeignKey(
+        DiscoveryPilotUsage,
+        on_delete=models.CASCADE,
+        related_name="brave_request_attempts",
+    )
+    campaign_segment = models.CharField(max_length=20)
+    query_fingerprint = models.CharField(max_length=64)
+    status = models.CharField(
+        max_length=10,
+        choices=Status.choices,
+        default=Status.STARTED,
+    )
+    response_status = models.PositiveSmallIntegerField(null=True, blank=True)
+    started_at = models.DateTimeField(auto_now_add=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["started_at", "id"]
+        indexes = [
+            models.Index(
+                fields=["usage", "started_at"],
+                name="brave_attempt_usage_idx",
+            )
+        ]
 
 
 class EstablishmentUnit(models.Model):

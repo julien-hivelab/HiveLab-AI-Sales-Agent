@@ -1,0 +1,642 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from threading import Barrier
+from unittest.mock import patch
+
+import pytest
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.core.management import call_command
+from django.db import close_old_connections, connection, connections
+from django.test import Client, override_settings
+from django.urls import reverse
+from django.utils import timezone
+
+from apps.audit.models import AgentRun
+from apps.audit.orchestration import new_run_state
+from apps.companies.models import Company
+from apps.discovery.candidates import (
+    CandidateReviewError,
+    candidate_fingerprint,
+    persist_search_candidates,
+    review_candidate,
+)
+from apps.discovery.management.commands.purge_expired_discovery_candidates import (
+    Command as PurgeExpiredCandidatesCommand,
+)
+from apps.discovery.models import (
+    BraveRequestAttempt,
+    DiscoveryCandidate,
+    DiscoveryPilotUsage,
+)
+from apps.discovery.pilot_limits import (
+    BudgetedBraveSearchProvider,
+    PilotLimitReached,
+    reserve_brave_request,
+    reserve_enrichment_page,
+)
+from apps.discovery.providers import ProviderPage, WebSearchProviderError
+from apps.discovery.schemas import (
+    DiscoveryLanguage,
+    DiscoveryRegion,
+    SearchOrigin,
+    SearchQuery,
+    SearchResult,
+    SourceProvenance,
+)
+from apps.discovery.web_search import WebSearchConfigurationError, WebSearchService
+from apps.enrichment.tasks import search_campaigns_task
+from apps.signals.models import CompanySignal
+
+pytestmark = pytest.mark.django_db(transaction=True)
+
+
+def _seed_campaigns():
+    call_command("seed_campaigns", verbosity=0)
+
+
+def _run() -> AgentRun:
+    return AgentRun.objects.create(
+        workflow_type="discovery_orchestration",
+        status=AgentRun.Status.RUNNING,
+        input_data={},
+        result_data=new_run_state(["discovery", "web_search"]),
+    )
+
+
+def _result(
+    *,
+    url="https://search.example.test/result/1",
+    title="Acme Systems | Odoo migration",
+    excerpt="Project in Wallonia.",
+    campaigns=("odoo",),
+    retrieved_at=None,
+):
+    retrieved_at = retrieved_at or datetime(2026, 1, 1, tzinfo=UTC)
+    origins = [
+        SearchOrigin(
+            campaign=campaign,
+            region=DiscoveryRegion.WALLONIA,
+            language=DiscoveryLanguage.FRENCH,
+            query=f"ERP in wallonia ({campaign})",
+        )
+        for campaign in campaigns
+    ]
+    provenance = SourceProvenance(
+        source_key="simulated-web-search",
+        external_id=url,
+        url=url,
+        title=title,
+        retrieved_at=retrieved_at,
+        excerpt=excerpt,
+    )
+    return SearchResult(
+        title=title,
+        url=url,
+        excerpt=excerpt,
+        relevance_score=0.8,
+        origins=origins,
+        provenance=provenance,
+    )
+
+
+def test_persists_candidate_without_creating_company_or_signal():
+    _seed_campaigns()
+    run = _run()
+    company = Company.objects.create(
+        name="Acme Systems",
+        enterprise_number="0123456749",
+        domain="acme.example.test",
+        region="wallonia",
+    )
+    result = _result(
+        url="https://acme.example.test/case-study",
+        excerpt="BCE 0123.456.749. ERP migration in Wallonia.",
+    )
+    before_company_count = Company.objects.count()
+
+    counts = persist_search_candidates(agent_run=run, results=(result,))
+
+    candidate = DiscoveryCandidate.objects.get()
+    assert counts == {"created": 1, "duplicates": 0, "limit_reached": 0}
+    assert candidate.review_status == DiscoveryCandidate.ReviewStatus.PENDING
+    assert candidate.proposed_name == "Acme Systems"
+    assert candidate.proposed_enterprise_number == "0123456749"
+    assert candidate.matched_company == company
+    assert "BCE number" in candidate.match_reason
+    assert Company.objects.count() == before_company_count
+    assert not CompanySignal.objects.filter(
+        verification_status=CompanySignal.VerificationStatus.VERIFIED
+    ).exists()
+
+
+def test_unidentified_candidate_is_pending_without_fabricated_identity():
+    _seed_campaigns()
+    run = _run()
+    result = _result(title="ERP migration services in Wallonia")
+
+    persist_search_candidates(agent_run=run, results=(result,))
+
+    candidate = DiscoveryCandidate.objects.get()
+    assert candidate.review_status == DiscoveryCandidate.ReviewStatus.PENDING
+    assert candidate.proposed_name == ""
+    assert candidate.proposed_enterprise_number == ""
+    assert candidate.matched_company is None
+    assert Company.objects.count() == 0
+
+
+def test_shared_domain_is_ambiguous_and_contradictory_bce_is_not_matched():
+    _seed_campaigns()
+    run = _run()
+    Company.objects.create(name="First Ltd", domain="shared.example.test")
+    Company.objects.create(name="Second Ltd", domain="shared.example.test")
+    shared = _result(url="https://shared.example.test/article")
+    persist_search_candidates(agent_run=run, results=(shared,))
+
+    shared_candidate = DiscoveryCandidate.objects.get()
+    assert shared_candidate.review_status == DiscoveryCandidate.ReviewStatus.AMBIGUOUS
+    assert shared_candidate.matched_company is None
+
+    known_bce = Company.objects.create(
+        name="BCE Company",
+        enterprise_number="0123456749",
+        domain="bce-company.example.test",
+        region="wallonia",
+    )
+    different_domain_company = Company.objects.create(
+        name="Domain Company",
+        domain="other.example.test",
+    )
+    conflicting = _result(
+        url="https://other.example.test/article",
+        title="BCE Company | ERP",
+        excerpt="BCE 0123.456.749 Wallonia",
+    )
+    persist_search_candidates(agent_run=run, results=(conflicting,))
+
+    conflict_candidate = DiscoveryCandidate.objects.exclude(
+        pk=shared_candidate.pk
+    ).get()
+    assert conflict_candidate.review_status == DiscoveryCandidate.ReviewStatus.AMBIGUOUS
+    assert conflict_candidate.matched_company is None
+    assert known_bce.pk != different_domain_company.pk
+
+    name_bce_conflict = _result(
+        url="https://unknown.example.test/article",
+        title="BCE Company | ERP",
+        excerpt="BCE 0123.456.848 in Wallonia.",
+    )
+    persist_search_candidates(agent_run=run, results=(name_bce_conflict,))
+    name_conflict_candidate = DiscoveryCandidate.objects.exclude(
+        pk__in=[shared_candidate.pk, conflict_candidate.pk]
+    ).get()
+    assert (
+        name_conflict_candidate.review_status
+        == DiscoveryCandidate.ReviewStatus.AMBIGUOUS
+    )
+    assert name_conflict_candidate.matched_company is None
+
+
+def test_same_result_is_deduplicated_per_campaign_but_retained_across_campaigns():
+    _seed_campaigns()
+    run = _run()
+    result = _result(
+        url="https://search.example.test/shared?utm_source=first",
+        campaigns=("odoo", "retail"),
+    )
+
+    first = persist_search_candidates(agent_run=run, results=(result,))
+    second = persist_search_candidates(agent_run=run, results=(result,))
+
+    assert first == {"created": 2, "duplicates": 0, "limit_reached": 0}
+    assert second == {"created": 0, "duplicates": 2, "limit_reached": 0}
+    assert DiscoveryCandidate.objects.count() == 2
+    assert set(
+        DiscoveryCandidate.objects.values_list("campaign__segment", flat=True)
+    ) == {
+        "odoo",
+        "retail",
+    }
+    assert candidate_fingerprint(
+        campaign_segment="odoo",
+        source_url="https://search.example.test/shared?utm_source=second#section",
+    ) == candidate_fingerprint(
+        campaign_segment="odoo",
+        source_url="https://www.search.example.test/shared?utm_source=first",
+    )
+    assert candidate_fingerprint(
+        campaign_segment="odoo",
+        source_url=(
+            "https://search.example.test/shared?page=2"
+            "&email=contact%40example.test&session_id=private"
+        ),
+    ) == candidate_fingerprint(
+        campaign_segment="odoo",
+        source_url="https://search.example.test/shared?page=2",
+    )
+
+
+def test_distinct_results_from_known_domain_propose_the_same_company():
+    _seed_campaigns()
+    run = _run()
+    company = Company.objects.create(
+        name="Known Company",
+        domain="known.example.test",
+        region="wallonia",
+    )
+    results = (
+        _result(
+            url="https://known.example.test/news/one",
+            title="Known Company | First update",
+        ),
+        _result(
+            url="https://known.example.test/news/two",
+            title="Known Company | Second update",
+        ),
+    )
+
+    persist_search_candidates(agent_run=run, results=results)
+
+    assert DiscoveryCandidate.objects.count() == 2
+    assert set(
+        DiscoveryCandidate.objects.values_list("matched_company_id", flat=True)
+    ) == {company.pk}
+
+
+def test_acceptance_and_rejection_are_transactional_and_idempotent():
+    _seed_campaigns()
+    run = _run()
+    persist_search_candidates(
+        agent_run=run,
+        results=(
+            _result(
+                url="https://new.example.test/erp",
+                title="New Company | ERP",
+            ),
+        ),
+    )
+    candidate = DiscoveryCandidate.objects.get()
+
+    updated, company = review_candidate(
+        candidate_id=str(candidate.pk),
+        action=DiscoveryCandidate.ReviewStatus.ACCEPTED,
+    )
+    repeated, repeated_company = review_candidate(
+        candidate_id=str(candidate.pk),
+        action=DiscoveryCandidate.ReviewStatus.ACCEPTED,
+    )
+
+    assert updated.review_status == DiscoveryCandidate.ReviewStatus.ACCEPTED
+    assert company is not None
+    assert company.pk == repeated_company.pk
+    assert repeated.pk == candidate.pk
+    assert Company.objects.filter(name="New Company").count() == 1
+
+    rejected_result = _result(
+        url="https://rejected.example.test/erp",
+        title="Rejected Company | ERP",
+    )
+    persist_search_candidates(agent_run=run, results=(rejected_result,))
+    rejected = DiscoveryCandidate.objects.get(source_url=str(rejected_result.url))
+    before = Company.objects.count()
+    review_candidate(
+        candidate_id=str(rejected.pk),
+        action=DiscoveryCandidate.ReviewStatus.REJECTED,
+    )
+    with pytest.raises(CandidateReviewError, match="cannot be accepted"):
+        review_candidate(
+            candidate_id=str(rejected.pk),
+            action=DiscoveryCandidate.ReviewStatus.ACCEPTED,
+        )
+    assert Company.objects.count() == before
+
+
+def test_admin_exposes_candidate_review_and_accept_action():
+    _seed_campaigns()
+    run = _run()
+    persist_search_candidates(
+        agent_run=run,
+        results=(
+            _result(
+                url="https://admin.example.test/erp",
+                title="Admin Review Company | ERP",
+            ),
+        ),
+    )
+    candidate = DiscoveryCandidate.objects.get()
+    admin_user = get_user_model().objects.create_superuser(
+        username="candidate-reviewer",
+        email="reviewer@example.test",
+        password="test-password",
+    )
+    client = Client()
+    client.force_login(admin_user)
+
+    response = client.get(reverse("admin:discovery_discoverycandidate_changelist"))
+    assert response.status_code == 200
+    assert b"Admin Review Company" in response.content
+
+    response = client.post(
+        reverse("admin:discovery_discoverycandidate_changelist"),
+        {
+            "action": "accept_candidates",
+            "_selected_action": [str(candidate.pk)],
+            "index": "0",
+        },
+    )
+    assert response.status_code == 302
+    candidate.refresh_from_db()
+    assert candidate.review_status == DiscoveryCandidate.ReviewStatus.ACCEPTED
+    assert candidate.matched_company is not None
+
+
+def test_concurrent_acceptance_creates_only_one_company():
+    if connection.vendor != "postgresql":
+        pytest.skip("Concurrent row/advisory locks are validated on PostgreSQL.")
+    _seed_campaigns()
+    run = _run()
+    persist_search_candidates(
+        agent_run=run,
+        results=(
+            _result(
+                url="https://new.example.test/erp",
+                title="Concurrent Company | ERP",
+            ),
+        ),
+    )
+    candidate_id = str(DiscoveryCandidate.objects.get().pk)
+    barrier = Barrier(2)
+
+    def accept():
+        close_old_connections()
+        try:
+            barrier.wait(timeout=5)
+            return review_candidate(
+                candidate_id=candidate_id,
+                action=DiscoveryCandidate.ReviewStatus.ACCEPTED,
+            )[1].pk
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        company_ids = list(executor.map(lambda _: accept(), range(2)))
+
+    assert company_ids[0] == company_ids[1]
+    assert Company.objects.filter(name="Concurrent Company").count() == 1
+
+
+class _FakeBraveProvider:
+    provider_name = "brave"
+
+    def __init__(self):
+        self.calls = 0
+
+    def search(self, queries, *, limit, cursor=None):
+        self.calls += 1
+        return ProviderPage[SearchResult](items=[])
+
+
+def test_brave_request_and_enrichment_page_caps_are_recorded_before_work():
+    run = _run()
+    query = SearchQuery(
+        campaign="odoo",
+        region=DiscoveryRegion.WALLONIA,
+        language=DiscoveryLanguage.FRENCH,
+        query="ERP Wallonia",
+    )
+    fake_provider = _FakeBraveProvider()
+    budgeted = BudgetedBraveSearchProvider(fake_provider, run)
+    with override_settings(DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=2):
+        budgeted.search([query], limit=1)
+        budgeted.search([query], limit=1)
+        with pytest.raises(PilotLimitReached, match="Brave request limit"):
+            budgeted.search([query], limit=1)
+    usage = DiscoveryPilotUsage.objects.get(agent_run=run)
+    assert usage.request_attempts == 2
+    assert fake_provider.calls == 2
+    assert (
+        usage.brave_request_attempts.filter(
+            status=BraveRequestAttempt.Status.COMPLETED
+        ).count()
+        == 2
+    )
+
+    with override_settings(DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES=1):
+        reserve_enrichment_page(run)
+        with pytest.raises(PilotLimitReached, match="Enrichment page limit"):
+            reserve_enrichment_page(run)
+    usage.refresh_from_db()
+    assert usage.enrichment_pages_attempted == 1
+
+
+def test_brave_request_cap_is_atomic_under_concurrency():
+    if connection.vendor != "postgresql":
+        pytest.skip("Concurrent database quotas are validated on PostgreSQL.")
+    run = _run()
+    query = SearchQuery(
+        campaign="odoo",
+        region=DiscoveryRegion.WALLONIA,
+        language=DiscoveryLanguage.FRENCH,
+        query="ERP Wallonia",
+    )
+    barrier = Barrier(8)
+
+    def reserve(_):
+        close_old_connections()
+        try:
+            barrier.wait(timeout=5)
+            reserve_brave_request(agent_run=run, query=query)
+            return True
+        except PilotLimitReached:
+            return False
+        finally:
+            connections.close_all()
+
+    with override_settings(DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=3):
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            reservations = list(executor.map(reserve, range(8)))
+
+    assert sum(reservations) == 3
+    usage = DiscoveryPilotUsage.objects.get(agent_run=run)
+    assert usage.request_attempts == 3
+    assert usage.brave_request_attempts.count() == 3
+
+
+def test_failed_brave_attempt_is_counted_again_on_retry():
+    run = _run()
+    query = SearchQuery(
+        campaign="odoo",
+        region=DiscoveryRegion.WALLONIA,
+        language=DiscoveryLanguage.FRENCH,
+        query="ERP Wallonia",
+    )
+
+    class RetryOnceProvider(_FakeBraveProvider):
+        def search(self, queries, *, limit, cursor=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise WebSearchProviderError("temporary", status_code=503)
+            return ProviderPage[SearchResult](items=[])
+
+    provider = RetryOnceProvider()
+    budgeted = BudgetedBraveSearchProvider(provider, run)
+    with pytest.raises(WebSearchProviderError):
+        budgeted.search([query], limit=1)
+    budgeted.search([query], limit=1)
+
+    usage = DiscoveryPilotUsage.objects.get(agent_run=run)
+    assert usage.request_attempts == 2
+    assert (
+        usage.brave_request_attempts.filter(
+            status=BraveRequestAttempt.Status.FAILED
+        ).count()
+        == 1
+    )
+    assert (
+        usage.brave_request_attempts.filter(
+            status=BraveRequestAttempt.Status.COMPLETED
+        ).count()
+        == 1
+    )
+
+
+def test_web_search_service_requires_run_and_enforces_brave_tracking():
+    _seed_campaigns()
+    run = _run()
+    provider = _FakeBraveProvider()
+    with override_settings(
+        WEB_SEARCH_ENABLED=True,
+        BRAVE_SEARCH_RESULT_RETENTION_DAYS=2,
+        DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=1,
+    ):
+        with pytest.raises(WebSearchConfigurationError, match="AgentRun"):
+            WebSearchService().search(
+                campaign_segments=["odoo"],
+                regions=[DiscoveryRegion.WALLONIA],
+                provider=provider,
+                max_queries=1,
+            )
+        assert provider.calls == 0
+
+        report = WebSearchService().search(
+            campaign_segments=["odoo"],
+            regions=[DiscoveryRegion.WALLONIA],
+            provider=provider,
+            max_queries=5,
+            max_requests=5,
+            agent_run=run,
+        )
+
+    assert report.stats["requests"] == 1
+    assert report.stats["queries_selected"] == 1
+    assert report.stats["queries_skipped_by_limit"] > 0
+    assert provider.calls == 1
+    assert DiscoveryPilotUsage.objects.get(agent_run=run).request_attempts == 1
+
+
+def test_candidate_cap_stops_new_persistence_explicitly():
+    _seed_campaigns()
+    run = _run()
+    results = tuple(
+        _result(
+            url=f"https://search.example.test/result/{number}",
+            title=f"Candidate {number} | ERP",
+        )
+        for number in range(3)
+    )
+
+    with override_settings(DISCOVERY_PILOT_MAX_CANDIDATES=2):
+        counts = persist_search_candidates(agent_run=run, results=results)
+
+    assert counts == {"created": 2, "duplicates": 0, "limit_reached": 1}
+    assert DiscoveryCandidate.objects.count() == 2
+    assert DiscoveryPilotUsage.objects.get(agent_run=run).candidates_retained == 2
+
+
+def test_brave_candidate_requires_explicit_retention_period():
+    _seed_campaigns()
+    run = _run()
+    result = _result()
+    result = result.model_copy(
+        update={
+            "provenance": result.provenance.model_copy(update={"source_key": "brave"})
+        }
+    )
+    with override_settings(BRAVE_SEARCH_RESULT_RETENTION_DAYS=0):
+        with pytest.raises(CandidateReviewError, match="retention is not configured"):
+            persist_search_candidates(agent_run=run, results=(result,))
+    assert not DiscoveryCandidate.objects.exists()
+    assert settings.WEB_SEARCH_ENABLED is False
+
+
+def test_expired_provider_candidates_are_purgeable_without_deleting_simulated_data():
+    _seed_campaigns()
+    run = _run()
+    brave_result = _result(url="https://brave.example.test/story")
+    brave_result = brave_result.model_copy(
+        update={
+            "provenance": brave_result.provenance.model_copy(
+                update={"source_key": "brave"}
+            )
+        }
+    )
+    simulated_result = _result(url="https://simulated.example.test/story")
+    with override_settings(BRAVE_SEARCH_RESULT_RETENTION_DAYS=2):
+        persist_search_candidates(agent_run=run, results=(brave_result,))
+    persist_search_candidates(agent_run=run, results=(simulated_result,))
+    DiscoveryCandidate.objects.filter(source_key="brave").update(
+        retention_expires_at=timezone.now()
+    )
+
+    PurgeExpiredCandidatesCommand().handle(dry_run=True)
+    assert DiscoveryCandidate.objects.count() == 2
+    PurgeExpiredCandidatesCommand().handle(dry_run=False)
+    assert list(DiscoveryCandidate.objects.values_list("source_key", flat=True)) == [
+        "simulated-web-search"
+    ]
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_search_task_persists_only_review_candidates_and_respects_dry_run(
+    dry_run,
+    monkeypatch,
+):
+    _seed_campaigns()
+    run = AgentRun.objects.create(
+        workflow_type="discovery_orchestration",
+        status=AgentRun.Status.PENDING,
+        input_data={
+            "campaigns": ["odoo"],
+            "regions": ["wallonia"],
+            "sources": ["discovery", "web_search"],
+            "mode": "simulated",
+            "dry_run": dry_run,
+        },
+        result_data=new_run_state(["discovery", "web_search"]),
+    )
+    monkeypatch.setattr("apps.enrichment.tasks._schedule_enrichment", lambda _: None)
+
+    with patch(
+        "apps.discovery.brave_search.httpx.Client",
+        side_effect=AssertionError("Simulated search must not create an HTTP client."),
+    ):
+        search_campaigns_task.apply(args=[str(run.pk)], throw=True)
+
+    if dry_run:
+        assert not DiscoveryCandidate.objects.exists()
+        assert not DiscoveryPilotUsage.objects.filter(agent_run=run).exists()
+    else:
+        assert 0 < DiscoveryCandidate.objects.count() <= 30
+        usage = DiscoveryPilotUsage.objects.get(agent_run=run)
+        assert usage.candidates_retained == DiscoveryCandidate.objects.count()
+        assert all(
+            candidate.review_status == DiscoveryCandidate.ReviewStatus.PENDING
+            for candidate in DiscoveryCandidate.objects.all()
+        )
+        search_campaigns_task.apply(args=[str(run.pk)], throw=True)
+        usage.refresh_from_db()
+        assert usage.candidates_retained == DiscoveryCandidate.objects.count()
+    assert Company.objects.count() == 0
+    assert not CompanySignal.objects.filter(
+        verification_status=CompanySignal.VerificationStatus.VERIFIED
+    ).exists()

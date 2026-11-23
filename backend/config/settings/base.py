@@ -139,6 +139,30 @@ WEB_SEARCH_MAX_RESPONSE_BYTES = int(
     os.environ.get("WEB_SEARCH_MAX_RESPONSE_BYTES", "1048576")
 )
 BRAVE_SEARCH_API_KEY = os.environ.get("BRAVE_SEARCH_API_KEY", "")
+BRAVE_SEARCH_RESULT_RETENTION_DAYS = int(
+    os.environ.get("BRAVE_SEARCH_RESULT_RETENTION_DAYS", "0")
+)
+DISCOVERY_PILOT_MAX_BRAVE_REQUESTS = min(
+    36,
+    int(os.environ.get("DISCOVERY_PILOT_MAX_BRAVE_REQUESTS", "36")),
+)
+DISCOVERY_PILOT_MAX_CANDIDATES = min(
+    30,
+    int(os.environ.get("DISCOVERY_PILOT_MAX_CANDIDATES", "30")),
+)
+DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES = min(
+    30,
+    int(os.environ.get("DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES", "30")),
+)
+if (
+    min(
+        DISCOVERY_PILOT_MAX_BRAVE_REQUESTS,
+        DISCOVERY_PILOT_MAX_CANDIDATES,
+        DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES,
+    )
+    < 1
+):
+    raise RuntimeError("Discovery pilot limits must be positive.")
 WEBSITE_ENRICHMENT_ENABLED = (
     os.environ.get("WEBSITE_ENRICHMENT_ENABLED", "false").lower() == "true"
 )

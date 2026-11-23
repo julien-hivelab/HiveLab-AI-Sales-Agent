@@ -18,6 +18,10 @@ WEB_SEARCH_PAGE_SIZE=20
 WEB_SEARCH_TIMEOUT_SECONDS=5
 WEB_SEARCH_MAX_RESPONSE_BYTES=1048576
 BRAVE_SEARCH_API_KEY=
+BRAVE_SEARCH_RESULT_RETENTION_DAYS=0
+DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=36
+DISCOVERY_PILOT_MAX_CANDIDATES=30
+DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES=30
 ```
 
 `WEB_SEARCH_ENABLED` must be explicitly enabled before selecting `brave`.
@@ -48,6 +52,41 @@ cap, explicit timeout, and disabled redirects are enforced. No live Brave
 request has been made as part of this implementation. The account-specific
 quota, pricing, retention, and usage terms must be confirmed before enabling
 the provider.
+
+## Candidate persistence and human review
+
+Search results are persisted as `DiscoveryCandidate` records, not as `Company`,
+`SourceRecord`, or `CompanySignal` rows. The stable fingerprint includes the
+campaign, provider, and canonical result URL; the same result can therefore be
+reviewed separately for different campaigns, while retries do not duplicate it.
+Candidates remain `pending` unless the deterministic identity checks find an
+ambiguous or conflicting match. A match is only a proposal; a result never
+creates a company or a verified signal by itself.
+
+Review candidates in Django Admin at
+`/admin/discovery/discoverycandidate/`. Filter by campaign and status, inspect the
+source and proposed match, and use the Accept, Reject, or Mark ambiguous actions.
+Acceptance locks the candidate in a database transaction, reuses a reliable
+existing-company match where available, and otherwise creates a company only
+after an explicit human action. Similar names alone are not merged.
+
+Brave is disabled by default. `BRAVE_SEARCH_RESULT_RETENTION_DAYS=0` prevents
+Brave results from being saved; set a positive value only after confirming the
+account's retention terms. Saved provider candidates carry an expiry and are
+hidden from the review list after that time. Schedule the purge command in line
+with the confirmed retention policy:
+
+```powershell
+.\backend\.venv\Scripts\python.exe backend\manage.py purge_expired_discovery_candidates --dry-run
+.\backend\.venv\Scripts\python.exe backend\manage.py purge_expired_discovery_candidates
+```
+
+Server-side, database-locked per-AgentRun limits cap Brave request attempts at
+36, retained candidates at 30, and enrichment page attempts at 30. A request
+attempt is reserved before calling Brave so concurrency, retries, or a worker
+crash cannot hide possible provider usage; an attempt left `started` is
+conservatively counted. No price or cost is calculated as confirmed by this
+project.
 
 Official references:
 
