@@ -41,7 +41,15 @@ class CompanyService:
         enterprise_number: str | None = None,
         **attributes: Any,
     ) -> tuple[Company, bool]:
-        allowed_fields = {"domain", "website", "region", "nace_codes"}
+        allowed_fields = {
+            "address",
+            "domain",
+            "is_active",
+            "nace_codes",
+            "postal_code",
+            "region",
+            "website",
+        }
         unsupported_fields = attributes.keys() - allowed_fields
         if unsupported_fields:
             fields = ", ".join(sorted(unsupported_fields))

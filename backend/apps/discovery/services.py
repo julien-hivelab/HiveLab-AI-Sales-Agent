@@ -232,7 +232,6 @@ class DiscoveryService:
                     if not isinstance(match_counts, dict):
                         raise RuntimeError("Invalid campaign statistics state.")
                     match_counts[segment] += 1
-                region = select_company_region(candidate, regions, configs, matches)
                 if decision.domain_collision or decision.action == "ambiguous":
                     stats["ambiguous"] = int(stats["ambiguous"]) + 1
                 if decision.action == DeduplicationService.AMBIGUOUS:
@@ -258,7 +257,6 @@ class DiscoveryService:
                     with transaction.atomic():
                         _, created, unit_counts = persist_candidate(
                             candidate=candidate,
-                            region=region,
                             decision=decision,
                             requested_regions=regions,
                         )
@@ -336,8 +334,14 @@ def matching_campaigns(
     requested_regions: list[DiscoveryRegion],
     configs: dict[str, CampaignDiscoveryConfig],
 ) -> list[str]:
+    if candidate.active is False:
+        return []
     candidate_regions = {candidate.region}
-    candidate_regions.update(unit.region for unit in candidate.establishment_units)
+    candidate_regions.update(
+        unit.region
+        for unit in candidate.establishment_units
+        if unit.active is not False
+    )
     text = normalize_text(
         " ".join(
             [
@@ -374,42 +378,36 @@ def matching_campaigns(
     return matches
 
 
-def select_company_region(
-    candidate: CandidateCompany,
-    requested_regions: list[DiscoveryRegion],
-    configs: dict[str, CampaignDiscoveryConfig],
-    matching_segments: list[str],
-) -> DiscoveryRegion:
-    matching_regions = set()
-    candidate_regions = {candidate.region}
-    candidate_regions.update(unit.region for unit in candidate.establishment_units)
-    for segment in matching_segments:
-        matching_regions.update(
-            candidate_regions.intersection(configs[segment].regions)
-        )
-    for region in requested_regions:
-        if region in matching_regions:
-            return region
-    raise DiscoveryError("A matched candidate has no requested region.")
-
-
 def persist_candidate(
     *,
     candidate: CandidateCompany,
-    region: DiscoveryRegion,
     decision: DeduplicationDecision,
     requested_regions: list[DiscoveryRegion],
 ) -> tuple[Company, bool, tuple[int, int]]:
     if decision.action == DeduplicationService.AMBIGUOUS:
         raise DiscoveryError("A domain collision requires manual review.")
+    attributes: dict[str, object] = {}
+    domain = normalize_domain(candidate.domain) or normalize_domain(
+        str(candidate.website or "")
+    )
+    if domain:
+        attributes["domain"] = domain
+    if candidate.website:
+        attributes["website"] = str(candidate.website)
+    if candidate.address:
+        attributes["address"] = candidate.address
+    if candidate.postal_code:
+        attributes["postal_code"] = candidate.postal_code
+    if candidate.region != DiscoveryRegion.UNKNOWN:
+        attributes["region"] = candidate.region.value
+    if candidate.active is not None:
+        attributes["is_active"] = candidate.active
+    if candidate.nace_codes:
+        attributes["nace_codes"] = candidate.nace_codes
     company, created = CompanyService.create_or_update_company_with_status(
         name=candidate.name,
         enterprise_number=candidate.enterprise_number,
-        domain=normalize_domain(candidate.domain)
-        or normalize_domain(str(candidate.website or "")),
-        website=str(candidate.website or ""),
-        region=region.value,
-        nace_codes=candidate.nace_codes,
+        **attributes,
     )
     units_created = 0
     units_updated = 0
@@ -454,11 +452,14 @@ def upsert_establishment_unit(
             }
         )
     if not created:
+        changed_fields = []
         for field, value in defaults.items():
-            if field != "company":
+            if field != "company" and getattr(unit, field) != value:
                 setattr(unit, field, value)
-        unit.full_clean()
-        unit.save()
+                changed_fields.append(field)
+        if changed_fields:
+            unit.full_clean()
+            unit.save(update_fields=[*changed_fields, "updated_at"])
     return unit, created
 
 

@@ -1,0 +1,444 @@
+import hashlib
+import json
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
+
+from apps.audit.models import AgentRun
+from apps.companies.models import Company
+from apps.companies.services import CompanyService
+from apps.discovery.bce_csv import (
+    BCE_CSV_FORMAT,
+    BceCsvCompanySource,
+    BceCsvEntry,
+    BceCsvError,
+    _matches_regions,
+)
+from apps.discovery.models import DataSource, EstablishmentUnit, SourceRecord
+from apps.discovery.schemas import (
+    CandidateCompany,
+    CandidateEstablishmentUnit,
+    DiscoveryRegion,
+)
+from apps.discovery.services import upsert_establishment_unit
+
+WORKFLOW_TYPE = "bce_csv_import"
+TARGET_REGIONS = {DiscoveryRegion.WALLONIA, DiscoveryRegion.BRUSSELS}
+
+
+class BceCsvImportService:
+    def run(
+        self,
+        path: str | Path,
+        *,
+        source_file_id: str | None = None,
+        source_date: date | None = None,
+        encoding: str = "utf-8-sig",
+        batch_size: int = 100,
+        limit: int | None = None,
+        dry_run: bool = False,
+        resume: bool = False,
+    ) -> tuple[AgentRun, dict[str, Any]]:
+        max_companies = settings.DISCOVERY_MAX_COMPANIES
+        limit = max_companies if limit is None else limit
+        if batch_size < 1 or batch_size > max_companies:
+            raise BceCsvError(
+                f"Batch size must be between 1 and DISCOVERY_MAX_COMPANIES "
+                f"({max_companies})."
+            )
+        if limit < 1 or limit > max_companies:
+            raise BceCsvError(
+                f"Limit must be between 1 and DISCOVERY_MAX_COMPANIES "
+                f"({max_companies})."
+            )
+
+        source = BceCsvCompanySource(
+            path,
+            source_file_id=source_file_id,
+            source_date=source_date,
+            encoding=encoding,
+        )
+        run_input = {
+            "source_file_id": source.file.source_file_id,
+            "source_date": source.file.source_date.isoformat(),
+            "source_file_sha256": source.file.sha256,
+            "path_name": source.file.path.name,
+            "format": BCE_CSV_FORMAT,
+            "encoding": encoding,
+            "batch_size": batch_size,
+            "limit": limit,
+            "regions": sorted(region.value for region in TARGET_REGIONS),
+            "dry_run": dry_run,
+        }
+        run = self._get_run(run_input, resume=resume)
+        checkpoint = int(run.result_data.get("resume_after_data_row", 0))
+        report = _empty_report(run_input, dry_run)
+
+        try:
+            batch: list[BceCsvEntry] = []
+            selected = 0
+            seen_enterprise_numbers: set[str] = set()
+            for entry in source.iter_entries():
+                report["rows_read"] = source.rows_read
+                report["duplicate_units"] += entry.duplicate_units
+                if entry.disposition == "rejected":
+                    report["rejected"] += 1
+                    if entry.reason == "invalid_enterprise_number":
+                        report["invalid_enterprise_numbers"] += 1
+                    continue
+                if entry.disposition == "person_excluded":
+                    report["persons_excluded"] += 1
+                    continue
+                if entry.disposition == "unknown_entity_type_excluded":
+                    report["unknown_entity_type_excluded"] += 1
+                    continue
+
+                candidate = entry.candidate
+                if candidate is None:
+                    report["rejected"] += 1
+                    continue
+                report["candidates_read"] += 1
+                if not _matches_regions(candidate, TARGET_REGIONS):
+                    report["filtered_out"] += 1
+                    continue
+                selected += 1
+                existing = CompanyService.find_existing_company(
+                    candidate.enterprise_number
+                )
+                duplicate_identity = (
+                    candidate.enterprise_number in seen_enterprise_numbers
+                    or existing is not None
+                )
+                if duplicate_identity:
+                    report["duplicates"] += 1
+                seen_enterprise_numbers.add(candidate.enterprise_number)
+                if dry_run:
+                    if existing is None:
+                        report["would_create"] += 1
+                    elif _company_differs(existing, candidate):
+                        report["would_update"] += 1
+                    else:
+                        report["unchanged"] += 1
+                if entry.last_data_row <= checkpoint:
+                    if not dry_run:
+                        report["unchanged"] += 1
+                    if selected >= limit:
+                        break
+                    continue
+                batch.append(entry)
+                if len(batch) >= batch_size:
+                    checkpoint = self._persist_batch(
+                        batch=batch,
+                        run=run,
+                        report=report,
+                        source=source,
+                        dry_run=dry_run,
+                    )
+                    batch = []
+                if selected >= limit:
+                    break
+
+            if batch:
+                checkpoint = self._persist_batch(
+                    batch=batch,
+                    run=run,
+                    report=report,
+                    source=source,
+                    dry_run=dry_run,
+                )
+            report["resume_after_data_row"] = max(checkpoint, source.rows_read)
+            source_after = BceCsvCompanySource(
+                source.file.path,
+                source_file_id=source.file.source_file_id,
+                source_date=source.file.source_date,
+                encoding=encoding,
+            )
+            if source_after.file.sha256 != source.file.sha256:
+                raise BceCsvError("CSV file changed while it was being imported.")
+        except Exception as exc:
+            run.status = AgentRun.Status.FAILED
+            run.error_message = f"{type(exc).__name__}: {exc}"
+            run.finished_at = timezone.now()
+            run.result_data = report | {
+                "resume_after_data_row": checkpoint,
+            }
+            run.save(
+                update_fields=[
+                    "status",
+                    "error_message",
+                    "finished_at",
+                    "result_data",
+                ]
+            )
+            raise
+
+        run.status = AgentRun.Status.COMPLETED
+        run.error_message = ""
+        run.finished_at = timezone.now()
+        run.result_data = report
+        run.save(
+            update_fields=["status", "error_message", "finished_at", "result_data"]
+        )
+        return run, report
+
+    @staticmethod
+    def _get_run(run_input: dict[str, Any], *, resume: bool) -> AgentRun:
+        if not resume:
+            return AgentRun.objects.create(
+                workflow_type=WORKFLOW_TYPE,
+                status=AgentRun.Status.RUNNING,
+                started_at=timezone.now(),
+                input_data=run_input,
+            )
+        for previous in AgentRun.objects.filter(
+            workflow_type=WORKFLOW_TYPE,
+            status__in=[AgentRun.Status.RUNNING, AgentRun.Status.FAILED],
+        ):
+            if previous.input_data == run_input:
+                previous.status = AgentRun.Status.RUNNING
+                previous.started_at = timezone.now()
+                previous.finished_at = None
+                previous.error_message = ""
+                previous.save(
+                    update_fields=[
+                        "status",
+                        "started_at",
+                        "finished_at",
+                        "error_message",
+                    ]
+                )
+                return previous
+        raise BceCsvError(
+            "No interrupted import matches this file and its import parameters."
+        )
+
+    @staticmethod
+    def _persist_batch(
+        *,
+        batch: list[BceCsvEntry],
+        run: AgentRun,
+        report: dict[str, Any],
+        source: BceCsvCompanySource,
+        dry_run: bool,
+    ) -> int:
+        batch_checkpoint = max(entry.last_data_row for entry in batch)
+        if dry_run:
+            report["resume_after_data_row"] = batch_checkpoint
+            run.result_data = report.copy()
+            run.save(update_fields=["result_data"])
+            return batch_checkpoint
+
+        with transaction.atomic():
+            data_source = _get_data_source(source)
+            for entry in batch:
+                candidate = entry.candidate
+                if candidate is None:
+                    continue
+                company, created, changed = _upsert_company(candidate)
+                report["created"] += int(created)
+                report["updated"] += int(not created and changed)
+                report["unchanged"] += int(not created and not changed)
+                units = _upsert_units(company, candidate)
+                report["units_created"] += units[0]
+                report["units_updated"] += units[1]
+                report["units_unchanged"] += units[2]
+                if _upsert_source_record(
+                    source=source,
+                    data_source=data_source,
+                    candidate=candidate,
+                    company=company,
+                    entry=entry,
+                ):
+                    report["duplicate_source_records"] += 1
+
+            run.result_data = report | {
+                "resume_after_data_row": batch_checkpoint,
+            }
+            run.save(update_fields=["result_data"])
+        return batch_checkpoint
+
+
+def _empty_report(run_input: dict[str, Any], dry_run: bool) -> dict[str, Any]:
+    return {
+        "source_file_id": run_input["source_file_id"],
+        "source_date": run_input["source_date"],
+        "sha256": run_input["source_file_sha256"],
+        "format": run_input["format"],
+        "dry_run": dry_run,
+        "rows_read": 0,
+        "candidates_read": 0,
+        "filtered_out": 0,
+        "created": 0,
+        "updated": 0,
+        "unchanged": 0,
+        "would_create": 0,
+        "would_update": 0,
+        "units_created": 0,
+        "units_updated": 0,
+        "units_unchanged": 0,
+        "rejected": 0,
+        "invalid_enterprise_numbers": 0,
+        "persons_excluded": 0,
+        "unknown_entity_type_excluded": 0,
+        "duplicate_units": 0,
+        "duplicates": 0,
+        "duplicate_source_records": 0,
+        "resume_after_data_row": 0,
+    }
+
+
+def _get_data_source(source: BceCsvCompanySource) -> DataSource:
+    file = source.file
+    name = f"BCE CSV {file.source_file_id[:80]} {file.sha256[:12]}"
+    data_source, _ = DataSource.objects.get_or_create(
+        name=name,
+        source_type="bce_csv",
+        defaults={
+            "license_info": (
+                "Synthetic local import format. Terms and authorization for "
+                "marketing use of real BCE data are unverified."
+            )
+        },
+    )
+    return data_source
+
+
+def _upsert_company(
+    candidate: CandidateCompany,
+) -> tuple[Company, bool, bool]:
+    attributes: dict[str, Any] = {}
+    if candidate.address:
+        attributes["address"] = candidate.address
+    if candidate.postal_code:
+        attributes["postal_code"] = candidate.postal_code
+    if candidate.region != DiscoveryRegion.UNKNOWN:
+        attributes["region"] = candidate.region.value
+    if candidate.active is not None:
+        attributes["is_active"] = candidate.active
+    if candidate.nace_codes:
+        attributes["nace_codes"] = candidate.nace_codes
+
+    existing = CompanyService.find_existing_company(candidate.enterprise_number)
+    if existing is not None and not _company_differs(existing, candidate):
+        return existing, False, False
+    company, created = CompanyService.create_or_update_company_with_status(
+        name=candidate.name,
+        enterprise_number=candidate.enterprise_number,
+        **attributes,
+    )
+    return company, created, not created
+
+
+def _company_differs(company: Company, candidate: CandidateCompany) -> bool:
+    comparable: dict[str, Any] = {"name": candidate.name}
+    if candidate.address:
+        comparable["address"] = candidate.address
+    if candidate.postal_code:
+        comparable["postal_code"] = candidate.postal_code
+    if candidate.region != DiscoveryRegion.UNKNOWN:
+        comparable["region"] = candidate.region.value
+    if candidate.active is not None:
+        comparable["is_active"] = candidate.active
+    if candidate.nace_codes:
+        comparable["nace_codes"] = candidate.nace_codes
+    return any(
+        getattr(company, field_name) != value
+        for field_name, value in comparable.items()
+    )
+
+
+def _upsert_units(
+    company: Company,
+    candidate: CandidateCompany,
+) -> tuple[int, int, int]:
+    created = 0
+    updated = 0
+    unchanged = 0
+    for candidate_unit in candidate.establishment_units:
+        if candidate_unit.region not in TARGET_REGIONS:
+            continue
+        previous = EstablishmentUnit.objects.filter(
+            establishment_number=candidate_unit.establishment_number
+        ).first()
+        unit, unit_created = upsert_establishment_unit(company, candidate_unit)
+        if unit_created:
+            created += 1
+        elif previous is not None and _unit_differs(previous, candidate_unit, company):
+            updated += 1
+        else:
+            unchanged += 1
+    return created, updated, unchanged
+
+
+def _unit_differs(
+    unit: EstablishmentUnit,
+    candidate_unit: CandidateEstablishmentUnit,
+    company: Company,
+) -> bool:
+    values = {
+        "company_id": company.pk,
+        "address": candidate_unit.address,
+        "postal_code": candidate_unit.postal_code,
+        "region": candidate_unit.region.value,
+        "is_active": candidate_unit.active,
+        "nace_codes": candidate_unit.nace_codes,
+    }
+    return any(getattr(unit, field) != value for field, value in values.items())
+
+
+def _upsert_source_record(
+    *,
+    source: BceCsvCompanySource,
+    data_source: DataSource,
+    candidate: CandidateCompany,
+    company: Company,
+    entry: BceCsvEntry,
+) -> bool:
+    file = source.file
+    metadata = {
+        "format": BCE_CSV_FORMAT,
+        "source_file_id": file.source_file_id,
+        "source_date": file.source_date.isoformat(),
+        "source_file_sha256": file.sha256,
+        "first_data_row": entry.first_data_row,
+        "last_data_row": entry.last_data_row,
+        "entity_type": entry.entity_type,
+        "enterprise_active": candidate.active,
+        "enterprise_address": candidate.address,
+        "enterprise_postal_code": candidate.postal_code,
+        "enterprise_region": candidate.region.value,
+        "enterprise_nace_codes": candidate.nace_codes,
+        "establishment_numbers": [
+            unit.establishment_number for unit in candidate.establishment_units
+        ],
+    }
+    external_id = hashlib.sha256(
+        (
+            f"{file.source_file_id}\0{file.sha256}\0"
+            f"{candidate.enterprise_number}\0{entry.first_data_row}"
+        ).encode()
+    ).hexdigest()
+    content_hash = hashlib.sha256(
+        json.dumps(metadata, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+    existing = SourceRecord.objects.filter(
+        source=data_source,
+        external_id=external_id,
+    ).first()
+    SourceRecord.objects.update_or_create(
+        source=data_source,
+        external_id=external_id,
+        defaults={
+            "company": company,
+            "url": "",
+            "title": f"Local CSV import: {file.source_file_id}",
+            "content_hash": content_hash,
+            "retrieved_at": file.retrieved_at,
+            "metadata": metadata,
+        },
+    )
+    return existing is not None

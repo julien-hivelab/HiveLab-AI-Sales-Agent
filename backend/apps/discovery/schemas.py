@@ -111,9 +111,12 @@ class CandidateCompany(BaseModel):
     external_id: str = Field(min_length=1, max_length=255)
     name: str = Field(min_length=1, max_length=255)
     enterprise_number: str | None = None
+    address: str = Field(default="", max_length=500)
+    postal_code: str = Field(default="", max_length=20)
     domain: str = Field(default="", max_length=253)
     website: AnyHttpUrl | None = None
     region: DiscoveryRegion
+    active: bool | None = None
     nace_codes: list[str] = Field(default_factory=list)
     sector_categories: list[str] = Field(default_factory=list)
     search_text: str = Field(default="", max_length=5000)

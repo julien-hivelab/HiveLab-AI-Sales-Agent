@@ -16,9 +16,12 @@ class Company(models.Model):
         validators=[validate_enterprise_number, MaxLengthValidator(10)],
     )
     name = models.CharField(max_length=255)
+    address = models.CharField(max_length=500, blank=True)
+    postal_code = models.CharField(max_length=20, blank=True)
     domain = models.CharField(max_length=253, blank=True)
     website = models.URLField(max_length=500, blank=True)
     region = models.CharField(max_length=100, blank=True)
+    is_active = models.BooleanField(null=True, blank=True)
     nace_codes = models.JSONField(default=list, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

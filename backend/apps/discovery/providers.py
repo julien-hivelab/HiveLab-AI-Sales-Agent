@@ -42,8 +42,14 @@ class SimulatedCompanySource:
         candidates = [
             company
             for company in self._companies
-            if company.region in query.regions
-            or any(unit.region in query.regions for unit in company.establishment_units)
+            if company.active is not False
+            and (
+                company.region in query.regions
+                or any(
+                    unit.region in query.regions and unit.active is not False
+                    for unit in company.establishment_units
+                )
+            )
         ]
         offset = _parse_cursor(query.cursor)
         items = candidates[offset : offset + query.limit]

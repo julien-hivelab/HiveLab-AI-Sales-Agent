@@ -309,7 +309,9 @@ def test_discover_prospects_persists_companies_units_and_is_idempotent():
     assert first_run.result_data["duplicates"] == 1
     assert Company.objects.count() == 4
     assert EstablishmentUnit.objects.count() == 5
-    assert Company.objects.get(enterprise_number="0123456947").region == "brussels"
+    cross_region_company = Company.objects.get(enterprise_number="0123456947")
+    assert cross_region_company.region == "flanders"
+    assert cross_region_company.establishment_units.get().region == "brussels"
     assert SourceRecord.objects.count() == 0
     assert CompanySignal.objects.count() == 0
 
