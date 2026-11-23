@@ -19,11 +19,26 @@ DEFAULT_DISCOVERY_CONFIGS: dict[str, dict[str, object]] = {
             "erp-migratie",
             "erp-integratie",
         ],
+        "include_keywords_by_language": {
+            "fr": [
+                "utilise Odoo",
+                "recrutement Odoo",
+                "migration ERP",
+                "intégration ERP",
+            ],
+            "nl": ["Odoo gebruiken", "Odoo vacature", "ERP-migratie", "ERP-integratie"],
+            "en": ["uses Odoo", "Odoo hiring", "ERP migration", "ERP integration"],
+        },
         "exclude_keywords": [],
         "query_templates": [
             '"{keyword}" "{region}"',
             '"{keyword}" "{region}" "{language}"',
         ],
+        "query_templates_by_language": {
+            "fr": ['"{keyword}" {region}', '"{keyword}" entreprise {region}'],
+            "nl": ['"{keyword}" {region}', '"{keyword}" bedrijf {region}'],
+            "en": ['"{keyword}" {region}', '"{keyword}" company {region}'],
+        },
         "languages": ["fr", "nl", "en"],
     },
     "retail": {
@@ -43,12 +58,37 @@ DEFAULT_DISCOVERY_CONFIGS: dict[str, dict[str, object]] = {
             "winkelopening",
             "voorraad",
         ],
+        "include_keywords_by_language": {
+            "fr": [
+                "ouverture magasin",
+                "réseau de distribution",
+                "point de vente POS",
+                "gestion stock",
+            ],
+            "nl": [
+                "winkelopening",
+                "distributienetwerk",
+                "kassasysteem",
+                "voorraadbeheer",
+            ],
+            "en": [
+                "store opening",
+                "retail network expansion",
+                "point of sale POS",
+                "inventory management",
+            ],
+        },
         "exclude_keywords": [],
         "query_templates": [
             '"{keyword}" "{region}"',
             '"{keyword}" "{region}" "{language}"',
         ],
-        "languages": ["fr", "nl"],
+        "query_templates_by_language": {
+            "fr": ['"{keyword}" {region}', '"{keyword}" magasin {region}'],
+            "nl": ['"{keyword}" {region}', '"{keyword}" winkel {region}'],
+            "en": ['"{keyword}" {region}', '"{keyword}" retail {region}'],
+        },
+        "languages": ["fr", "nl", "en"],
     },
     "industry": {
         "regions": ["wallonia", "brussels"],
@@ -68,11 +108,36 @@ DEFAULT_DISCOVERY_CONFIGS: dict[str, dict[str, object]] = {
             "logistiek",
             "magazijn",
         ],
+        "include_keywords_by_language": {
+            "fr": [
+                "traçabilité",
+                "RFID",
+                "gestion entrepôt",
+                "production logistique",
+            ],
+            "nl": [
+                "traceerbaarheid",
+                "RFID",
+                "magazijnbeheer",
+                "productie logistiek",
+            ],
+            "en": [
+                "traceability",
+                "RFID",
+                "warehouse management",
+                "production logistics",
+            ],
+        },
         "exclude_keywords": [],
         "query_templates": [
             '"{keyword}" "{region}"',
             '"{keyword}" "{region}" "{language}"',
         ],
+        "query_templates_by_language": {
+            "fr": ['"{keyword}" {region}', '"{keyword}" industrie {region}'],
+            "nl": ['"{keyword}" {region}', '"{keyword}" industrie {region}'],
+            "en": ['"{keyword}" {region}', '"{keyword}" industry {region}'],
+        },
         "languages": ["fr", "nl", "en"],
     },
 }

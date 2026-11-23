@@ -145,7 +145,7 @@ def test_discovery_config_and_search_queries_are_campaign_specific():
         DiscoveryRegion.WALLONIA,
         DiscoveryRegion.BRUSSELS,
     ]
-    assert {"fr", "nl"} == {language.value for language in config.languages}
+    assert {"fr", "nl", "en"} == {language.value for language in config.languages}
     queries = build_search_queries(
         campaign,
         config,

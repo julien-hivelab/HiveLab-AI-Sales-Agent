@@ -129,6 +129,16 @@ CELERY_TASK_SOFT_TIME_LIMIT = 240
 DISCOVERY_MAX_COMPANIES = int(os.environ.get("DISCOVERY_MAX_COMPANIES", "1000"))
 DISCOVERY_BATCH_SIZE = int(os.environ.get("DISCOVERY_BATCH_SIZE", "25"))
 WEB_SEARCH_ENABLED = os.environ.get("WEB_SEARCH_ENABLED", "false").lower() == "true"
+WEB_SEARCH_PROVIDER = os.environ.get("WEB_SEARCH_PROVIDER", "simulated").lower()
+WEB_SEARCH_MAX_QUERIES = int(os.environ.get("WEB_SEARCH_MAX_QUERIES", "50"))
+WEB_SEARCH_MAX_REQUESTS = int(os.environ.get("WEB_SEARCH_MAX_REQUESTS", "100"))
+WEB_SEARCH_MAX_RESULTS = int(os.environ.get("WEB_SEARCH_MAX_RESULTS", "1000"))
+WEB_SEARCH_PAGE_SIZE = int(os.environ.get("WEB_SEARCH_PAGE_SIZE", "20"))
+WEB_SEARCH_TIMEOUT_SECONDS = float(os.environ.get("WEB_SEARCH_TIMEOUT_SECONDS", "5"))
+WEB_SEARCH_MAX_RESPONSE_BYTES = int(
+    os.environ.get("WEB_SEARCH_MAX_RESPONSE_BYTES", "1048576")
+)
+BRAVE_SEARCH_API_KEY = os.environ.get("BRAVE_SEARCH_API_KEY", "")
 
 LOGGING = {
     "version": 1,

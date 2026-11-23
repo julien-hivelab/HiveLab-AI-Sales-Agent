@@ -312,8 +312,12 @@ def build_search_queries(
         if region not in config.regions:
             continue
         for language in config.languages:
-            for keyword in keywords:
-                for template in config.query_templates:
+            localized_keywords = config.include_keywords_by_language.get(language)
+            localized_templates = config.query_templates_by_language.get(language)
+            selected_keywords = localized_keywords or keywords
+            selected_templates = localized_templates or config.query_templates
+            for keyword in selected_keywords:
+                for template in selected_templates:
                     queries.append(
                         SearchQuery(
                             campaign=campaign.segment,
@@ -326,7 +330,12 @@ def build_search_queries(
                             ),
                         )
                     )
-    return queries
+    unique_queries = {}
+    for query in queries:
+        unique_queries.setdefault(
+            (query.campaign, query.region, query.language, query.query), query
+        )
+    return list(unique_queries.values())
 
 
 def matching_campaigns(

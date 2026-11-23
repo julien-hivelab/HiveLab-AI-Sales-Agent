@@ -59,6 +59,18 @@ class Command(BaseCommand):
                     merged_filters["regions"] = filters["regions"]
                 if "discovery" not in merged_filters:
                     merged_filters["discovery"] = filters["discovery"]
+                else:
+                    discovery = merged_filters["discovery"]
+                    if isinstance(discovery, dict):
+                        discovery = discovery.copy()
+                        merged_filters["discovery"] = discovery
+                        default_discovery = filters["discovery"]
+                        for key in (
+                            "include_keywords_by_language",
+                            "query_templates_by_language",
+                        ):
+                            if key not in discovery:
+                                discovery[key] = default_discovery[key]
                 if merged_filters != existing_filters:
                     campaign.filters = merged_filters
                     campaign.save(update_fields=["filters", "updated_at"])

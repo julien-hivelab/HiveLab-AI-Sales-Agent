@@ -2,6 +2,7 @@ import re
 from datetime import datetime
 from enum import StrEnum
 from string import Formatter
+from typing import Literal
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from pydantic import (
@@ -41,8 +42,14 @@ class CampaignDiscoveryConfig(BaseModel):
     nace_codes: list[str] = Field(default_factory=list)
     sector_categories: list[str] = Field(default_factory=list)
     include_keywords: list[str] = Field(default_factory=list)
+    include_keywords_by_language: dict[DiscoveryLanguage, list[str]] = Field(
+        default_factory=dict
+    )
     exclude_keywords: list[str] = Field(default_factory=list)
     query_templates: list[str] = Field(default_factory=list)
+    query_templates_by_language: dict[DiscoveryLanguage, list[str]] = Field(
+        default_factory=dict
+    )
     languages: list[DiscoveryLanguage] = Field(
         default_factory=lambda: [DiscoveryLanguage.FRENCH]
     )
@@ -62,9 +69,42 @@ class CampaignDiscoveryConfig(BaseModel):
             raise ValueError("Values must not be empty.")
         return [value.strip() for value in values]
 
+    @field_validator("include_keywords_by_language")
+    @classmethod
+    def validate_localized_keywords(
+        cls, values: dict[DiscoveryLanguage, list[str]]
+    ) -> dict[DiscoveryLanguage, list[str]]:
+        return {
+            language: cls.validate_nonempty_strings(keywords)
+            for language, keywords in values.items()
+        }
+
     @field_validator("query_templates")
     @classmethod
     def validate_query_templates(cls, values: list[str]) -> list[str]:
+        cls._validate_templates(values)
+        return values
+
+    @field_validator("query_templates_by_language")
+    @classmethod
+    def validate_localized_templates(
+        cls, values: dict[DiscoveryLanguage, list[str]]
+    ) -> dict[DiscoveryLanguage, list[str]]:
+        return {
+            language: cls._validate_template_values(templates)
+            for language, templates in values.items()
+        }
+
+    @classmethod
+    def _validate_template_values(cls, values: list[str]) -> list[str]:
+        if any(not value.strip() for value in values):
+            raise ValueError("Query templates must not be empty.")
+        values = [value.strip() for value in values]
+        cls._validate_templates(values)
+        return values
+
+    @staticmethod
+    def _validate_templates(values: list[str]) -> None:
         allowed_fields = {"keyword", "region", "language"}
         for template in values:
             try:
@@ -80,7 +120,6 @@ class CampaignDiscoveryConfig(BaseModel):
                     "Unsupported query template fields: "
                     f"{sorted(fields - allowed_fields)}"
                 )
-        return values
 
 
 class SourceProvenance(BaseModel):
@@ -149,13 +188,24 @@ class SearchQuery(BaseModel):
     query: str = Field(min_length=1, max_length=500)
 
 
+class SearchOrigin(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    campaign: str
+    region: DiscoveryRegion
+    language: DiscoveryLanguage
+    query: str = Field(min_length=1, max_length=500)
+
+
 class SearchResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     title: str = Field(min_length=1, max_length=500)
     url: AnyHttpUrl
     excerpt: str = Field(default="", max_length=2000)
-    confidence: float = Field(ge=0, le=1)
+    relevance_score: float | None = Field(default=None, ge=0, le=1)
+    origins: list[SearchOrigin] = Field(default_factory=list)
+    verified: Literal[False] = False
     provenance: SourceProvenance
 
     @model_validator(mode="after")
@@ -171,3 +221,4 @@ class ProviderPage[ItemT](BaseModel):
     items: list[ItemT]
     next_cursor: str | None = None
     total_estimate: int | None = Field(default=None, ge=0)
+    metadata: dict[str, str | int | float | bool | None] = Field(default_factory=dict)

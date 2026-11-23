@@ -30,6 +30,21 @@ class WebSearchProvider(Protocol):
     ) -> ProviderPage[SearchResult]: ...
 
 
+class WebSearchProviderError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after: str | None = None,
+        quota_headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+        self.quota_headers = quota_headers or {}
+
+
 class SimulatedCompanySource:
     provider_name = "simulated"
 
@@ -65,6 +80,23 @@ class SimulatedCompanySource:
 class SimulatedWebSearchProvider:
     provider_name = "simulated"
 
+    def __init__(
+        self,
+        *,
+        results_by_query: dict[str, list[SearchResult]] | None = None,
+        empty_queries: set[str] | None = None,
+        failures: dict[str, int] | None = None,
+        duplicate_results: bool = False,
+        max_requests: int | None = None,
+    ) -> None:
+        self._results_by_query = results_by_query or {}
+        self._empty_queries = empty_queries or set()
+        self._failures = failures or {}
+        self._duplicate_results = duplicate_results
+        self._max_requests = max_requests
+        self.requests_made = 0
+        self.queries_seen: list[SearchQuery] = []
+
     def search(
         self,
         queries: list[SearchQuery],
@@ -74,7 +106,31 @@ class SimulatedWebSearchProvider:
     ) -> ProviderPage[SearchResult]:
         if limit < 1:
             raise ValueError("limit must be positive.")
-        results = [_simulated_search_result(query) for query in queries]
+        self.requests_made += 1
+        if self._max_requests is not None and self.requests_made > self._max_requests:
+            raise WebSearchProviderError(
+                "Simulated provider request limit exceeded.",
+                status_code=429,
+            )
+
+        results = []
+        for query in queries:
+            self.queries_seen.append(query)
+            if query.query in self._failures:
+                status_code = self._failures[query.query]
+                raise WebSearchProviderError(
+                    f"Simulated provider error: HTTP {status_code}.",
+                    status_code=status_code,
+                )
+            if query.query in self._empty_queries:
+                continue
+            query_results = self._results_by_query.get(query.query)
+            if query_results is None:
+                query_results = [_simulated_search_result(query)]
+            results.extend(query_results)
+            if self._duplicate_results and query_results:
+                results.append(query_results[0])
+
         offset = _parse_cursor(cursor)
         items = results[offset : offset + limit]
         next_offset = offset + len(items)
@@ -83,6 +139,7 @@ class SimulatedWebSearchProvider:
             items=items,
             next_cursor=next_cursor,
             total_estimate=len(results),
+            metadata={"provider_requests": self.requests_made},
         )
 
 
@@ -248,7 +305,7 @@ def _simulated_search_result(query: SearchQuery) -> SearchResult:
         title=provenance.title,
         url=url,
         excerpt=provenance.excerpt,
-        confidence=0.5,
+        relevance_score=0.5,
         provenance=provenance,
     )
 
