@@ -388,6 +388,8 @@ def test_service_extracts_safe_facts_and_is_idempotent():
     homepage = (
         "<title>Hive Lab - Home</title>"
         '<meta name="description" content="Technology services for retail.">'
+        '<meta property="article:published_time" '
+        'content="2026-10-12T08:30:00+02:00">'
         "<p>Our solutions include Odoo and RFID for warehouse logistics "
         "in Brussels.</p>"
         "<p>Contact sales@example.test or call +32 2 555 1234.</p>"
@@ -438,6 +440,7 @@ def test_service_extracts_safe_facts_and_is_idempotent():
     assert home_record.content_hash == hashlib.sha256(homepage.encode()).hexdigest()
     assert home_record.metadata["verification_status"] == "unverified"
     assert home_record.metadata["page_type"] == "homepage"
+    assert home_record.metadata["published_at"] == "2026-10-12T08:30:00+02:00"
     assert home_record.metadata["facts"]
     assert DataSource.objects.count() == 1
     assert "sales@example.test" not in str(home_record.metadata)

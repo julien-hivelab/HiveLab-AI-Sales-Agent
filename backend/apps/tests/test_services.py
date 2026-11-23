@@ -210,10 +210,15 @@ def test_qualification_database_constraint_rejects_duplicates():
 
 def test_signal_requires_a_verifiable_source_record():
     company = Company.objects.create(name="Entreprise de test")
+    campaign = Campaign.objects.create(name="Odoo", segment=Campaign.Segment.ODOO)
     signal = CompanySignal(
         company=company,
+        campaign=campaign,
         signal_type="hiring",
         description="Signal sans source",
+        evidence_excerpt="Nous recrutons un profil Odoo.",
+        evidence_hash="a" * 64,
+        rule_id="odoo-hiring-explicit",
         confidence=0.8,
         observed_at=datetime.now(UTC),
     )
@@ -238,15 +243,20 @@ def test_signal_requires_a_verifiable_source_record():
 @pytest.mark.parametrize("url", ["", "not-a-url", "ftp://example.test/article"])
 def test_signal_rejects_source_without_usable_url(url):
     company = Company.objects.create(name="Entreprise de test")
+    campaign = Campaign.objects.create(name="Odoo", segment=Campaign.Segment.ODOO)
     source = DataSource.objects.create(name="Public", source_type="website")
     record = SourceRecord.objects.create(
         company=company, source=source, url=url, retrieved_at=datetime.now(UTC)
     )
     signal = CompanySignal(
         company=company,
+        campaign=campaign,
         source_record=record,
         signal_type="test",
         description="Signal de test",
+        evidence_excerpt="Nous utilisons Odoo.",
+        evidence_hash="b" * 64,
+        rule_id="odoo-usage-explicit",
         confidence=0.8,
         observed_at=datetime.now(UTC),
     )
@@ -259,6 +269,7 @@ def test_signal_rejects_source_without_usable_url(url):
 def test_signal_rejects_other_company_and_protects_linked_source():
     company = Company.objects.create(name="Entreprise de test")
     other_company = Company.objects.create(name="Autre entreprise")
+    campaign = Campaign.objects.create(name="Odoo", segment=Campaign.Segment.ODOO)
     source = DataSource.objects.create(name="Public", source_type="website")
     record = SourceRecord.objects.create(
         company=company,
@@ -268,9 +279,13 @@ def test_signal_rejects_other_company_and_protects_linked_source():
     )
     signal = CompanySignal(
         company=other_company,
+        campaign=campaign,
         source_record=record,
         signal_type="test",
         description="Signal de test",
+        evidence_excerpt="Nous utilisons Odoo.",
+        evidence_hash="c" * 64,
+        rule_id="odoo-usage-explicit",
         confidence=0.8,
         observed_at=datetime.now(UTC),
     )

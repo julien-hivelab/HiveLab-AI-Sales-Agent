@@ -247,6 +247,7 @@ class ParsedWebsitePage:
     description: str
     text: str
     links: tuple[str, ...]
+    published_at: str | None
 
 
 class _VisibleTextParser(HTMLParser):
@@ -294,8 +295,20 @@ class _VisibleTextParser(HTMLParser):
             key = (
                 values.get("name", "").casefold()
                 or values.get("property", "").casefold()
+                or values.get("itemprop", "").casefold()
             )
-            if key in {"description", "og:description", "og:title", "og:site_name"}:
+            if key in {
+                "description",
+                "og:description",
+                "og:title",
+                "og:site_name",
+                "article:published_time",
+                "og:updated_time",
+                "datepublished",
+                "published_time",
+                "publish-date",
+                "date",
+            }:
                 self.metadata[key] = values.get("content", "")
         elif tag == "a" and len(self.links) < MAX_LINKS_PER_PAGE:
             href = values.get("href", "").strip()
@@ -365,6 +378,13 @@ def parse_website_page(response: HttpPageResponse) -> ParsedWebsitePage:
         description=description[:2000],
         text=text[:1_000_000],
         links=tuple(links),
+        published_at=(
+            parser.metadata.get("article:published_time")
+            or parser.metadata.get("datepublished")
+            or parser.metadata.get("published_time")
+            or parser.metadata.get("publish-date")
+            or parser.metadata.get("date")
+        ),
     )
 
 
@@ -735,6 +755,7 @@ def _persist_page(
     retrieved_at = timezone.now()
     metadata = {
         "page_type": page_type,
+        "crawl_authorization": "explicit_domain_allowlist",
         "verification_status": FACT_VERIFICATION_STATUS,
         "retrieved_at": retrieved_at.isoformat(),
         "content_sha256": content_hash,
@@ -742,6 +763,8 @@ def _persist_page(
         "facts": [asdict(fact) for fact in facts],
         "redirect_count": response.redirects,
     }
+    if page.published_at:
+        metadata["published_at"] = page.published_at
     url_hash = hashlib.sha256(response.url.encode("utf-8")).hexdigest()
     external_id = f"website:{company.pk}:{url_hash}"
     defaults = {

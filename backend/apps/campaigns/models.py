@@ -45,14 +45,20 @@ class Campaign(models.Model):
             raise ValidationError({"filters": "Campaign filters must be an object."})
 
         discovery_config = self.filters.get("discovery")
-        if discovery_config is None:
-            return
-
         from pydantic import ValidationError as PydanticValidationError
 
-        from apps.discovery.schemas import CampaignDiscoveryConfig
+        if discovery_config is not None:
+            from apps.discovery.schemas import CampaignDiscoveryConfig
 
-        try:
-            CampaignDiscoveryConfig.model_validate(discovery_config)
-        except PydanticValidationError as exc:
-            raise ValidationError({"filters": str(exc)}) from exc
+            try:
+                CampaignDiscoveryConfig.model_validate(discovery_config)
+            except PydanticValidationError as exc:
+                raise ValidationError({"filters": str(exc)}) from exc
+
+        if "signals" in self.filters:
+            from apps.signals.schemas import CampaignSignalConfig
+
+            try:
+                CampaignSignalConfig.model_validate(self.filters["signals"])
+            except PydanticValidationError as exc:
+                raise ValidationError({"filters": str(exc)}) from exc

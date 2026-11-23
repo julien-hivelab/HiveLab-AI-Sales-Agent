@@ -45,6 +45,8 @@ and `unverified` status.
 The service stores one `SourceRecord` per company and page, using a stable
 external ID for idempotent updates. The record includes the URL, retrieval
 time, SHA-256 content hash, title, page type, excerpt, and unverified facts.
+It also records `crawl_authorization: explicit_domain_allowlist` to identify
+pages fetched only after explicit domain allow-listing.
 Page bodies and obvious direct contact data such as email addresses and phone
 numbers are not stored. Person-like name patterns are conservatively excluded
 from fact excerpts. No company or signal is created or modified.

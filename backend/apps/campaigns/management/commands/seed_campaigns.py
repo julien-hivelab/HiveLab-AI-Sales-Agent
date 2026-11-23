@@ -2,6 +2,7 @@ from django.core.management.base import BaseCommand, CommandError
 
 from apps.campaigns.models import Campaign
 from apps.discovery.defaults import default_discovery_config
+from apps.signals.defaults import default_signal_config
 
 DEFAULT_CAMPAIGNS = (
     {
@@ -10,6 +11,7 @@ DEFAULT_CAMPAIGNS = (
         "filters": {
             "regions": ["Wallonie", "Bruxelles"],
             "discovery": default_discovery_config(Campaign.Segment.ODOO),
+            "signals": default_signal_config(Campaign.Segment.ODOO),
         },
         "scoring_config": {},
     },
@@ -19,6 +21,7 @@ DEFAULT_CAMPAIGNS = (
         "filters": {
             "regions": ["Wallonie", "Bruxelles"],
             "discovery": default_discovery_config(Campaign.Segment.RETAIL),
+            "signals": default_signal_config(Campaign.Segment.RETAIL),
         },
         "scoring_config": {},
     },
@@ -28,6 +31,7 @@ DEFAULT_CAMPAIGNS = (
         "filters": {
             "regions": ["Wallonie", "Bruxelles"],
             "discovery": default_discovery_config(Campaign.Segment.INDUSTRY),
+            "signals": default_signal_config(Campaign.Segment.INDUSTRY),
         },
         "scoring_config": {},
     },
@@ -71,8 +75,10 @@ class Command(BaseCommand):
                         ):
                             if key not in discovery:
                                 discovery[key] = default_discovery[key]
+                if "signals" not in merged_filters:
+                    merged_filters["signals"] = filters["signals"]
                 if merged_filters != existing_filters:
                     campaign.filters = merged_filters
                     campaign.save(update_fields=["filters", "updated_at"])
-                    action = "Added default discovery filters to"
+                    action = "Added default campaign filters to"
             self.stdout.write(f"{action} campaign: {campaign.name}")
