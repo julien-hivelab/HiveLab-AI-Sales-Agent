@@ -1,5 +1,6 @@
 import uuid
 
+from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator
 from django.db import models
 
@@ -37,3 +38,21 @@ class Campaign(models.Model):
 
     def __str__(self) -> str:
         return self.name
+
+    def clean(self) -> None:
+        super().clean()
+        if not isinstance(self.filters, dict):
+            raise ValidationError({"filters": "Campaign filters must be an object."})
+
+        discovery_config = self.filters.get("discovery")
+        if discovery_config is None:
+            return
+
+        from pydantic import ValidationError as PydanticValidationError
+
+        from apps.discovery.schemas import CampaignDiscoveryConfig
+
+        try:
+            CampaignDiscoveryConfig.model_validate(discovery_config)
+        except PydanticValidationError as exc:
+            raise ValidationError({"filters": str(exc)}) from exc

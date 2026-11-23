@@ -1,5 +1,6 @@
 import uuid
 
+from django.core.validators import RegexValidator
 from django.db import models
 
 from apps.companies.models import Company
@@ -50,3 +51,35 @@ class SourceRecord(models.Model):
             )
         ]
         ordering = ["-retrieved_at"]
+
+
+class EstablishmentUnit(models.Model):
+    establishment_number = models.CharField(
+        max_length=10,
+        unique=True,
+        validators=[RegexValidator(r"^[0-9]{10}$")],
+    )
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.CASCADE,
+        related_name="establishment_units",
+    )
+    address = models.CharField(max_length=500, blank=True)
+    postal_code = models.CharField(max_length=20, blank=True)
+    region = models.CharField(max_length=30, blank=True)
+    is_active = models.BooleanField(null=True, blank=True)
+    nace_codes = models.JSONField(default=list, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["establishment_number"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(establishment_number__regex=r"^[0-9]{10}$"),
+                name="establishment_number_canonical",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return self.establishment_number

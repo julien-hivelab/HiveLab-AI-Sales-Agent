@@ -1,24 +1,34 @@
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 from apps.campaigns.models import Campaign
+from apps.discovery.defaults import default_discovery_config
 
 DEFAULT_CAMPAIGNS = (
     {
         "name": "Intégration Odoo",
         "segment": Campaign.Segment.ODOO,
-        "filters": {"regions": ["Wallonie", "Bruxelles"]},
+        "filters": {
+            "regions": ["Wallonie", "Bruxelles"],
+            "discovery": default_discovery_config(Campaign.Segment.ODOO),
+        },
         "scoring_config": {},
     },
     {
         "name": "Retail et distribution",
         "segment": Campaign.Segment.RETAIL,
-        "filters": {"regions": ["Wallonie", "Bruxelles"]},
+        "filters": {
+            "regions": ["Wallonie", "Bruxelles"],
+            "discovery": default_discovery_config(Campaign.Segment.RETAIL),
+        },
         "scoring_config": {},
     },
     {
         "name": "Industrie et logistique",
         "segment": Campaign.Segment.INDUSTRY,
-        "filters": {"regions": ["Wallonie", "Bruxelles"]},
+        "filters": {
+            "regions": ["Wallonie", "Bruxelles"],
+            "discovery": default_discovery_config(Campaign.Segment.INDUSTRY),
+        },
         "scoring_config": {},
     },
 )
@@ -29,6 +39,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options) -> None:
         for campaign_data in DEFAULT_CAMPAIGNS:
+            filters = campaign_data["filters"].copy()
             campaign, created = Campaign.objects.get_or_create(
                 segment=campaign_data["segment"],
                 defaults={
@@ -38,4 +49,18 @@ class Command(BaseCommand):
                 },
             )
             action = "Created" if created else "Already exists"
+            if not created:
+                existing_filters = campaign.filters
+                if not isinstance(existing_filters, dict):
+                    raise CommandError(f"Invalid filters for campaign: {campaign.name}")
+
+                merged_filters = existing_filters.copy()
+                if "regions" not in merged_filters:
+                    merged_filters["regions"] = filters["regions"]
+                if "discovery" not in merged_filters:
+                    merged_filters["discovery"] = filters["discovery"]
+                if merged_filters != existing_filters:
+                    campaign.filters = merged_filters
+                    campaign.save(update_fields=["filters", "updated_at"])
+                    action = "Added default discovery filters to"
             self.stdout.write(f"{action} campaign: {campaign.name}")

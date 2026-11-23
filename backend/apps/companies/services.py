@@ -20,13 +20,27 @@ class CompanyService:
         return Company.objects.filter(enterprise_number=normalized).first()
 
     @staticmethod
-    @transaction.atomic
     def create_or_update_company(
         *,
         name: str,
         enterprise_number: str | None = None,
         **attributes: Any,
     ) -> Company:
+        company, _ = CompanyService.create_or_update_company_with_status(
+            name=name,
+            enterprise_number=enterprise_number,
+            **attributes,
+        )
+        return company
+
+    @staticmethod
+    @transaction.atomic
+    def create_or_update_company_with_status(
+        *,
+        name: str,
+        enterprise_number: str | None = None,
+        **attributes: Any,
+    ) -> tuple[Company, bool]:
         allowed_fields = {"domain", "website", "region", "nace_codes"}
         unsupported_fields = attributes.keys() - allowed_fields
         if unsupported_fields:
@@ -39,18 +53,18 @@ class CompanyService:
         candidate.full_clean(validate_unique=False)
         if normalized is None:
             candidate.save()
-            return candidate
+            return candidate, True
 
         company, created = Company.objects.select_for_update().get_or_create(
             enterprise_number=normalized,
             defaults={"name": name, **values},
         )
         if created:
-            return company
+            return company, True
 
         company.name = name
         for field, value in values.items():
             setattr(company, field, value)
         company.full_clean()
         company.save()
-        return company
+        return company, False
