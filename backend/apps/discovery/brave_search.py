@@ -113,7 +113,8 @@ class BraveSearchProvider:
                     content.extend(chunk)
         except httpx.RequestError as exc:
             raise WebSearchProviderError(
-                f"Brave Search request failed: {type(exc).__name__}."
+                f"Brave Search request failed: {type(exc).__name__}.",
+                retryable=True,
             ) from exc
         finally:
             logger.info("Brave Search request count: %d", self.requests_made)

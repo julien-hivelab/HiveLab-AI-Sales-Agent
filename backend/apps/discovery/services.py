@@ -107,7 +107,7 @@ class DiscoveryService:
         )
 
         try:
-            report = self._discover(
+            report = self.discover(
                 regions=regions,
                 campaign_segments=campaign_segments,
                 limit=limit,
@@ -126,6 +126,26 @@ class DiscoveryService:
         run.result_data = report
         run.save(update_fields=["status", "finished_at", "result_data"])
         return run, report
+
+    def discover(
+        self,
+        *,
+        regions: list[DiscoveryRegion],
+        campaign_segments: list[str],
+        limit: int,
+        dry_run: bool,
+        company_source: CompanySource | None = None,
+    ) -> dict[str, object]:
+        source = (
+            company_source if company_source is not None else SimulatedCompanySource()
+        )
+        return self._discover(
+            regions=regions,
+            campaign_segments=campaign_segments,
+            limit=limit,
+            dry_run=dry_run,
+            company_source=source,
+        )
 
     def _discover(
         self,
@@ -180,6 +200,8 @@ class DiscoveryService:
             "units_created": 0,
             "units_updated": 0,
             "campaign_matches": {segment: 0 for segment in campaign_segments},
+            "company_ids": [],
+            "company_campaigns": {},
             "rejection_reasons": {},
         }
 
@@ -255,7 +277,7 @@ class DiscoveryService:
 
                 try:
                     with transaction.atomic():
-                        _, created, unit_counts = persist_candidate(
+                        company, created, unit_counts = persist_candidate(
                             candidate=candidate,
                             decision=decision,
                             requested_regions=regions,
@@ -270,6 +292,19 @@ class DiscoveryService:
                 )
                 stats["units_created"] = int(stats["units_created"]) + unit_counts[0]
                 stats["units_updated"] = int(stats["units_updated"]) + unit_counts[1]
+                company_id = str(company.pk)
+                company_ids = stats["company_ids"]
+                company_campaigns = stats["company_campaigns"]
+                if not isinstance(company_ids, list) or not isinstance(
+                    company_campaigns, dict
+                ):
+                    raise RuntimeError("Invalid discovery company statistics.")
+                if company_id not in company_ids:
+                    company_ids.append(company_id)
+                matched_campaigns = company_campaigns.setdefault(company_id, [])
+                for segment in matches:
+                    if segment not in matched_campaigns:
+                        matched_campaigns.append(segment)
 
             next_cursor = page.next_cursor
             if next_cursor is None:

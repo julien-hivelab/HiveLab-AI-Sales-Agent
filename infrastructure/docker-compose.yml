@@ -58,7 +58,7 @@ services:
     build:
       context: ..
       dockerfile: infrastructure/Dockerfile.backend
-    command: celery -A config worker --loglevel=INFO --queues=discovery,research,outreach
+    command: celery -A config worker --loglevel=INFO --queues=discovery,research --concurrency=2
     env_file:
       - ../.env
     environment:

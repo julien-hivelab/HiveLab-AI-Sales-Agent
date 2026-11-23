@@ -1,15 +1,16 @@
 import hashlib
+import html
 import re
 import unicodedata
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from email.message import Message
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 from django.conf import settings
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 
 from apps.companies.models import Company
@@ -27,6 +28,11 @@ WEBSITE_SOURCE_TYPE = "website"
 WEBSITE_LICENSE_INFO = (
     "Public website content. Robots rules are respected but do not grant legal "
     "authorization; site terms and reuse rights must be reviewed separately."
+)
+SIMULATED_WEBSITE_SOURCE_NAME = "Simulated company websites"
+SIMULATED_WEBSITE_SOURCE_TYPE = "simulated_website"
+SIMULATED_WEBSITE_LICENSE_INFO = (
+    "Deterministic synthetic content; not an external source."
 )
 FACT_VERIFICATION_STATUS = "unverified"
 MAX_FACTS_PER_PAGE = 100
@@ -250,6 +256,62 @@ class ParsedWebsitePage:
     published_at: str | None
 
 
+class SimulatedWebsiteClient:
+    is_simulated = True
+    user_agent = "HiveLabSimulation/1.0"
+
+    def __init__(self, company: Company) -> None:
+        self.company = company
+        self.requests_made = 0
+
+    def get(
+        self,
+        url: str,
+        *,
+        authorize_url: Callable[[str], bool] | None = None,
+    ) -> HttpPageResponse:
+        self.requests_made += 1
+        parts = urlsplit(url)
+        if parts.path.casefold() == "/robots.txt":
+            return HttpPageResponse(
+                url=url,
+                status_code=404,
+                headers={"content-type": "text/plain"},
+                body=b"",
+            )
+        if authorize_url is not None and not authorize_url(url):
+            raise RobotsDisallowed("robots.txt disallows this URL.")
+
+        statement = _simulated_company_statement(self.company)
+        body = (
+            "<!doctype html><html><head>"
+            f"<title>{html.escape(self.company.name)}</title>"
+            '<meta name="description" content="Synthetic company profile">'
+            '<meta name="article:published_time" content="2026-01-01">'
+            "</head><body>"
+            f"<main><p>{html.escape(statement)}</p></main>"
+            "</body></html>"
+        ).encode()
+        return HttpPageResponse(
+            url=url,
+            status_code=200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            body=body,
+        )
+
+
+def _simulated_company_statement(company: Company) -> str:
+    nace_codes = company.nace_codes if isinstance(company.nace_codes, list) else []
+    normalized_codes = [str(code) for code in nace_codes]
+    if any(code.startswith("62") for code in normalized_codes):
+        return "We use Odoo to manage our production."
+    if any(code.startswith("47") for code in normalized_codes):
+        return "We are opening a new store next month."
+    if any(code.startswith(("52", "28", "10")) for code in normalized_codes):
+        return "We are implementing an RFID tracking system in our warehouse."
+    return "Our company provides business services."
+
+
 class _VisibleTextParser(HTMLParser):
     _ignored_tags = {
         "script",
@@ -395,7 +457,13 @@ class CompanyEnrichmentService:
         *,
         client: SafeWebsiteHttpClient | None = None,
         max_pages_per_domain: int | None = None,
+        simulation: bool = False,
+        dry_run: bool = False,
     ) -> CompanyEnrichmentReport:
+        if simulation and (
+            client is None or not getattr(client, "is_simulated", False)
+        ):
+            raise ValueError("Simulation requires an explicit simulated HTTP client.")
         if client is None:
             if not settings.WEBSITE_ENRICHMENT_ENABLED:
                 raise WebsiteFetchError(
@@ -435,6 +503,7 @@ class CompanyEnrichmentService:
             "records_created": 0,
             "records_updated": 0,
             "records_unchanged": 0,
+            "records_would_create": 0,
             "facts_extracted": 0,
         }
         errors: list[dict[str, object]] = []
@@ -457,7 +526,18 @@ class CompanyEnrichmentService:
                 self._record_error(errors, company, str(company.website), exc)
                 continue
             domain = _domain_key(start_url)
-            if domain not in allowed_domains:
+            if simulation:
+                if not domain.endswith(".example.test"):
+                    self._record_error(
+                        errors,
+                        company,
+                        start_url,
+                        WebsiteFetchError(
+                            "Simulated enrichment is limited to .example.test domains."
+                        ),
+                    )
+                    continue
+            elif domain not in allowed_domains:
                 self._record_error(
                     errors,
                     company,
@@ -465,8 +545,8 @@ class CompanyEnrichmentService:
                     WebsiteFetchError("Website domain is not explicitly allow-listed."),
                 )
                 continue
-            if data_source is None:
-                data_source = _get_website_data_source()
+            if data_source is None and not dry_run:
+                data_source = _get_website_data_source(simulation=simulation)
 
             pending = deque([start_url])
             visited: set[str] = set()
@@ -481,15 +561,20 @@ class CompanyEnrichmentService:
                     response, parsed = cached_page
                     stats["duplicate_pages"] = int(stats["duplicate_pages"]) + 1
                     page_facts = extract_company_facts(company, parsed, response.url)
-                    if data_source is not None:
+                    if data_source is not None and not dry_run:
                         status = _persist_page(
                             data_source,
                             company,
                             response,
                             parsed,
                             page_facts,
+                            simulation=simulation,
                         )
                         self._count_record_status(stats, status)
+                    elif dry_run:
+                        stats["records_would_create"] = (
+                            int(stats["records_would_create"]) + 1
+                        )
                     self._append_facts(facts, fact_keys, page_facts)
                     pending.extend(
                         link
@@ -520,6 +605,7 @@ class CompanyEnrichmentService:
                     continue
 
                 if response.status_code != 200:
+                    retry_after = response.headers.get("retry-after")
                     self._record_error(
                         errors,
                         company,
@@ -527,6 +613,7 @@ class CompanyEnrichmentService:
                         WebsiteFetchError(
                             f"Website returned HTTP {response.status_code}.",
                             status_code=response.status_code,
+                            retry_after=retry_after,
                         ),
                     )
                     continue
@@ -544,14 +631,20 @@ class CompanyEnrichmentService:
                 page_cache[response.url] = (response, parsed)
                 stats["pages_fetched"] = int(stats["pages_fetched"]) + 1
                 page_facts = extract_company_facts(company, parsed, response.url)
-                status = _persist_page(
-                    data_source,
-                    company,
-                    response,
-                    parsed,
-                    page_facts,
-                )
-                self._count_record_status(stats, status)
+                if data_source is not None and not dry_run:
+                    status = _persist_page(
+                        data_source,
+                        company,
+                        response,
+                        parsed,
+                        page_facts,
+                        simulation=simulation,
+                    )
+                    self._count_record_status(stats, status)
+                elif dry_run:
+                    stats["records_would_create"] = (
+                        int(stats["records_would_create"]) + 1
+                    )
                 self._append_facts(facts, fact_keys, page_facts)
 
                 internal_links = [
@@ -587,6 +680,8 @@ class CompanyEnrichmentService:
         }
         if isinstance(error, WebsiteFetchError):
             error_data["status_code"] = error.status_code
+            error_data["retry_after"] = error.retry_after
+            error_data["retryable"] = error.retryable
         errors.append(error_data)
 
     @staticmethod
@@ -730,12 +825,24 @@ def _contains_term(text: str, term: str) -> bool:
     )
 
 
-def _get_website_data_source() -> DataSource:
-    source, _ = DataSource.objects.get_or_create(
-        name=WEBSITE_SOURCE_NAME,
-        source_type=WEBSITE_SOURCE_TYPE,
-        defaults={"license_info": WEBSITE_LICENSE_INFO},
+def _get_website_data_source(*, simulation: bool = False) -> DataSource:
+    name = SIMULATED_WEBSITE_SOURCE_NAME if simulation else WEBSITE_SOURCE_NAME
+    source_type = SIMULATED_WEBSITE_SOURCE_TYPE if simulation else WEBSITE_SOURCE_TYPE
+    license_info = (
+        SIMULATED_WEBSITE_LICENSE_INFO if simulation else WEBSITE_LICENSE_INFO
     )
+    with transaction.atomic():
+        if connection.vendor == "postgresql":
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    [f"website-data-source:{source_type}:{name}"],
+                )
+        source, _ = DataSource.objects.get_or_create(
+            name=name,
+            source_type=source_type,
+            defaults={"license_info": license_info},
+        )
     if not source.enabled:
         raise WebsiteFetchError("The website DataSource is disabled.")
     return source
@@ -747,6 +854,8 @@ def _persist_page(
     response: HttpPageResponse,
     page: ParsedWebsitePage,
     facts: list[EnrichmentFact],
+    *,
+    simulation: bool = False,
 ) -> str:
     content_hash = hashlib.sha256(response.body).hexdigest()
     title = _safe_title(page.title, company.name)
@@ -755,7 +864,9 @@ def _persist_page(
     retrieved_at = timezone.now()
     metadata = {
         "page_type": page_type,
-        "crawl_authorization": "explicit_domain_allowlist",
+        "crawl_authorization": (
+            "simulation" if simulation else "explicit_domain_allowlist"
+        ),
         "verification_status": FACT_VERIFICATION_STATUS,
         "retrieved_at": retrieved_at.isoformat(),
         "content_sha256": content_hash,
@@ -776,16 +887,12 @@ def _persist_page(
         "metadata": metadata,
     }
     with transaction.atomic():
-        existing = SourceRecord.objects.filter(
+        existing, created = SourceRecord.objects.get_or_create(
             source=source,
             external_id=external_id,
-        ).first()
-        if existing is None:
-            SourceRecord.objects.create(
-                source=source,
-                external_id=external_id,
-                **defaults,
-            )
+            defaults=defaults,
+        )
+        if created:
             return "created"
 
         existing_metadata = dict(existing.metadata)

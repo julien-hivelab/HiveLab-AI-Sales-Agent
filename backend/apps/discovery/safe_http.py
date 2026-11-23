@@ -25,9 +25,22 @@ READ_CHUNK_SIZE = 64 * 1024
 
 
 class WebsiteFetchError(RuntimeError):
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after: str | None = None,
+        retryable: bool = False,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.retry_after = retry_after
+        self.retryable = (
+            retryable
+            or status_code == 429
+            or (status_code is not None and status_code >= 500)
+        )
 
 
 class UnsafeWebsiteUrl(WebsiteFetchError):
@@ -146,13 +159,17 @@ class SafeWebsiteHttpClient:
                 addresses = self._resolver(normalized_host, port)
             except (OSError, socket.gaierror) as exc:
                 raise WebsiteFetchError(
-                    f"DNS resolution failed for {normalized_host!r}."
+                    f"DNS resolution failed for {normalized_host!r}.",
+                    retryable=True,
                 ) from exc
         else:
             addresses = [str(literal_address)]
 
         if not addresses:
-            raise WebsiteFetchError(f"No DNS addresses for {normalized_host!r}.")
+            raise WebsiteFetchError(
+                f"No DNS addresses for {normalized_host!r}.",
+                retryable=True,
+            )
 
         validated = []
         for value in dict.fromkeys(addresses):
@@ -235,7 +252,8 @@ class SafeWebsiteHttpClient:
 
         raise WebsiteFetchError(
             "HTTP request failed: "
-            f"{type(last_error).__name__ if last_error else 'unknown'}."
+            f"{type(last_error).__name__ if last_error else 'unknown'}.",
+            retryable=True,
         ) from last_error
 
     def _read_body(
@@ -326,10 +344,18 @@ class RobotsPolicy:
         self.requests_made += 1
         try:
             response = self.client.get(robots_url)
-        except WebsiteFetchError:
+        except WebsiteFetchError as exc:
+            if exc.retryable:
+                raise
             return None
         if response.status_code == 404:
             return _allow_all_robots(robots_url)
+        if response.status_code == 429 or response.status_code >= 500:
+            raise WebsiteFetchError(
+                f"robots.txt returned HTTP {response.status_code}.",
+                status_code=response.status_code,
+                retry_after=response.headers.get("retry-after"),
+            )
         if response.status_code != 200:
             return None
 

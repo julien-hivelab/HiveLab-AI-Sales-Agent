@@ -48,7 +48,7 @@ valeurs d'exemple.
 ```powershell
 Copy-Item .env.example .env
 # Modifier les valeurs secrètes locales dans .env avant le démarrage.
-docker compose --env-file .env -f infrastructure/docker-compose.yml up --build
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure/docker-compose.yml up --build
 ```
 
 L’API est exposée sur <http://localhost:8000>. Le service API applique les migrations
@@ -69,7 +69,29 @@ python manage.py seed_campaigns
 `industry`, sans modifier les campagnes déjà présentes. En mode Compose :
 
 ```powershell
-docker compose --env-file .env -f infrastructure/docker-compose.yml exec api python manage.py seed_campaigns
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure/docker-compose.yml exec api python manage.py seed_campaigns
+```
+
+## Orchestration de découverte
+
+Le worker consomme les queues `discovery` et `research`; aucune tâche `outreach`
+n'est lancée. Le mode `simulated`, activé par défaut, utilise uniquement les
+fournisseurs synthétiques. Le mode `configured` utilise les fournisseurs configurés;
+la recherche Brave et l'enrichissement de sites restent soumis à leurs activations
+et autorisations explicites.
+
+Depuis la racine du dépôt, lancer une exécution asynchrone :
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure/docker-compose.yml exec api python manage.py orchestrate_discovery --campaign odoo retail industry --region wallonia brussels --limit 50 --sources discovery web_search website signals --mode simulated
+```
+
+Ajouter `--dry-run` pour ne créer ni modifier aucune entreprise, unité,
+provenance ou signal. Consulter ou reprendre une exécution avec son UUID :
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure/docker-compose.yml exec api python manage.py orchestrate_discovery --status <RUN_ID>
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure/docker-compose.yml exec api python manage.py orchestrate_discovery --resume <RUN_ID>
 ```
 
 ## Tests et qualité
@@ -82,11 +104,20 @@ ruff check .
 ruff format --check .
 ```
 
-Les tests utilisent SQLite, des données synthétiques et aucun appel réseau réel.
-Si les variables PostgreSQL sont définies, pytest utilise cette base à la place :
-il crée une base de test et l'utilisateur PostgreSQL doit disposer de ce droit.
-Le test de création concurrente est exécuté uniquement sur PostgreSQL. Les tests
-Celery utilisent un broker en mémoire; ils ne remplacent pas une vérification Redis.
+Les tests utilisent des données synthétiques et aucun appel réseau réel. Sans
+configuration PostgreSQL, pytest utilise SQLite; avec les variables PostgreSQL, il
+crée une base de test et l'utilisateur PostgreSQL doit disposer de ce droit. Les
+tests Redis/Celery de bout en bout sont activés avec `S2_CELERY_INTEGRATION=1` et un
+broker/result backend Redis accessibles; ils consomment uniquement `discovery` et
+`research`.
+
+Le test de crash réel est activé séparément avec `S2_CELERY_CRASH_INTEGRATION=1`.
+Il nécessite le projet Compose actif, `.env`, un Redis temporaire nommé
+`hivelab-audit-redis` sur le réseau `hivelab-sales-agent_default`, exposé en loopback
+sur un port autre que `6379`, ainsi qu'un proxy loopback vers PostgreSQL pour que le
+venv Windows puisse créer sa base de test. Le test démarre et interrompt uniquement
+ses propres conteneurs worker; les délais de visibilité et de bail sont raccourcis
+dans ce test isolé.
 
 Les migrations de contraintes refusent les données existantes non conformes : par
 exemple, un numéro BCE non normalisé ou une version de scoring égale à zéro doit

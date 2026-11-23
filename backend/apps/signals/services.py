@@ -52,6 +52,8 @@ class SignalDetectionService:
         company: Company,
         campaign: Campaign,
         source_records: Iterable[SourceRecord] | None = None,
+        simulation: bool = False,
+        dry_run: bool = False,
     ) -> SignalProcessingReport:
         if not campaign.enabled:
             raise SignalConfigurationError(
@@ -61,7 +63,7 @@ class SignalDetectionService:
         if source_records is None:
             source_records = SourceRecord.objects.filter(
                 company=company,
-                source__source_type="website",
+                source__source_type=("simulated_website" if simulation else "website"),
                 source__enabled=True,
             ).select_related("source")
 
@@ -75,6 +77,9 @@ class SignalDetectionService:
             "signals_unchanged": 0,
             "signals_rejected_preserved": 0,
             "rejected_preserved": 0,
+            "signals_would_create": 0,
+            "signals_would_update": 0,
+            "signals_would_unchanged": 0,
         }
         processed_signals: dict[str, CompanySignal] = {}
 
@@ -84,7 +89,11 @@ class SignalDetectionService:
                 raise SignalEvidenceError(
                     "A source record belongs to a different company."
                 )
-            if not _is_authorized_company_page(record, company):
+            if not _is_authorized_company_page(
+                record,
+                company,
+                simulation=simulation,
+            ):
                 stats["records_rejected"] += 1
                 continue
 
@@ -102,6 +111,51 @@ class SignalDetectionService:
                 for rule in rules:
                     if not _matches_rule(rule, excerpt):
                         continue
+                    if dry_run:
+                        evidence_hash = hashlib.sha256(
+                            excerpt.casefold().encode("utf-8")
+                        ).hexdigest()
+                        existing = CompanySignal.objects.filter(
+                            company=company,
+                            campaign=campaign,
+                            source_record=record,
+                            signal_type=rule.category,
+                            evidence_hash=evidence_hash,
+                        ).first()
+                        if existing is None:
+                            status = "would_create"
+                        elif existing.verification_status == (
+                            CompanySignal.VerificationStatus.REJECTED
+                        ):
+                            status = "would_unchanged"
+                        else:
+                            expected_status = (
+                                CompanySignal.VerificationStatus.UNVERIFIED
+                                if simulation or rule.classification == "mention"
+                                else CompanySignal.VerificationStatus.VERIFIED
+                            )
+                            defaults = {
+                                "description": (
+                                    f"Observed {rule.category} on an authorized "
+                                    f"company page using rule {rule.id}."
+                                ),
+                                "evidence_excerpt": excerpt,
+                                "rule_id": rule.id,
+                                "confidence": rule.confidence,
+                                "verification_status": expected_status,
+                                "observed_at": record.retrieved_at,
+                                "published_at": published_at,
+                            }
+                            status = (
+                                "would_update"
+                                if any(
+                                    getattr(existing, field) != value
+                                    for field, value in defaults.items()
+                                )
+                                else "would_unchanged"
+                            )
+                        stats[f"signals_{status}"] += 1
+                        continue
                     signal, status = _upsert_signal(
                         company=company,
                         campaign=campaign,
@@ -109,6 +163,7 @@ class SignalDetectionService:
                         rule=rule,
                         excerpt=excerpt,
                         published_at=published_at,
+                        simulation=simulation,
                     )
                     stats[f"signals_{status}"] += 1
                     if status == "rejected_preserved":
@@ -138,8 +193,14 @@ def _load_rules(campaign: Campaign) -> tuple[CampaignSignalRule, ...]:
     return tuple(config.rules)
 
 
-def _is_authorized_company_page(record: SourceRecord, company: Company) -> bool:
-    if record.source.source_type != "website" or not record.source.enabled:
+def _is_authorized_company_page(
+    record: SourceRecord,
+    company: Company,
+    *,
+    simulation: bool = False,
+) -> bool:
+    expected_source_type = "simulated_website" if simulation else "website"
+    if record.source.source_type != expected_source_type or not record.source.enabled:
         return False
     if not company.website or not record.url.startswith("https://"):
         return False
@@ -150,7 +211,8 @@ def _is_authorized_company_page(record: SourceRecord, company: Company) -> bool:
         return False
     if metadata.get("verification_status") != "unverified":
         return False
-    if metadata.get("crawl_authorization") != "explicit_domain_allowlist":
+    expected_authorization = "simulation" if simulation else "explicit_domain_allowlist"
+    if metadata.get("crawl_authorization") != expected_authorization:
         return False
     if not metadata.get("page_type"):
         return False
@@ -214,6 +276,7 @@ def _upsert_signal(
     rule: CampaignSignalRule,
     excerpt: str,
     published_at: datetime | None,
+    simulation: bool = False,
 ) -> tuple[CompanySignal, str]:
     evidence_hash = hashlib.sha256(excerpt.casefold().encode("utf-8")).hexdigest()
     identity = {
@@ -223,11 +286,9 @@ def _upsert_signal(
         "signal_type": rule.category,
         "evidence_hash": evidence_hash,
     }
-    verification_status = (
-        CompanySignal.VerificationStatus.UNVERIFIED
-        if rule.classification == "mention"
-        else CompanySignal.VerificationStatus.VERIFIED
-    )
+    verification_status = CompanySignal.VerificationStatus.UNVERIFIED
+    if not simulation and rule.classification != "mention":
+        verification_status = CompanySignal.VerificationStatus.VERIFIED
     defaults = {
         "description": (
             f"Observed {rule.category} on an authorized company page using "

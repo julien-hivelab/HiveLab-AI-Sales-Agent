@@ -310,6 +310,7 @@ class WebSearchService:
         if isinstance(error, WebSearchProviderError):
             error_data["status_code"] = error.status_code
             error_data["retry_after"] = error.retry_after
+            error_data["retryable"] = error.retryable
             quota_headers = stats["quota_headers"]
             if isinstance(quota_headers, dict):
                 quota_headers.update(error.quota_headers)

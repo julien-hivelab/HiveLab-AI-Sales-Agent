@@ -1,0 +1,473 @@
+import logging
+import random
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from typing import Any
+
+from celery import chord, group
+from celery.exceptions import SoftTimeLimitExceeded
+from django.db import OperationalError
+
+from apps.audit.models import AgentRun
+from apps.audit.orchestration import (
+    MAX_AUTOMATIC_RETRIES,
+    OrchestrationTask,
+    PermanentTaskError,
+    TransientTaskError,
+    append_warnings,
+    claim_task,
+    complete_step,
+    complete_task,
+    fail_run,
+    finalize_run,
+    mark_task_retrying,
+    set_step_status,
+)
+from apps.campaigns.models import Campaign
+from apps.companies.models import Company
+from apps.discovery.providers import SimulatedWebSearchProvider
+from apps.discovery.schemas import DiscoveryRegion
+from apps.discovery.web_search import WebSearchService, create_web_search_provider
+from apps.discovery.website_enrichment import (
+    CompanyEnrichmentService,
+    SimulatedWebsiteClient,
+)
+from apps.signals.services import SignalDetectionService
+from config.celery import app
+
+logger = logging.getLogger(__name__)
+
+
+@app.task(
+    bind=True,
+    base=OrchestrationTask,
+    name="apps.enrichment.tasks.search_campaigns_task",
+)
+def search_campaigns_task(self: OrchestrationTask, run_id: str) -> dict[str, object]:
+    run = AgentRun.objects.get(pk=run_id)
+    input_data = run.input_data
+    campaigns = _string_list(input_data.get("campaigns"))
+    regions = _regions(input_data.get("regions"))
+    simulate = input_data.get("mode") == "simulated" or bool(input_data.get("dry_run"))
+
+    def operation() -> dict[str, object]:
+        provider = (
+            SimulatedWebSearchProvider() if simulate else create_web_search_provider()
+        )
+        try:
+            report = WebSearchService().search(
+                campaign_segments=campaigns,
+                regions=regions,
+                provider=provider,
+            )
+        finally:
+            close = getattr(provider, "close", None)
+            if callable(close):
+                close()
+        warnings = []
+        for error in report.stats.get("errors", []):
+            if not isinstance(error, dict):
+                continue
+            status_code = error.get("status_code")
+            if error.get("retryable") is True:
+                raise TransientTaskError(
+                    "Web search provider encountered a transient error.",
+                    retry_after=(
+                        str(error["retry_after"])
+                        if error.get("retry_after") is not None
+                        else None
+                    ),
+                )
+            if status_code == 429 or (
+                isinstance(status_code, int) and status_code >= 500
+            ):
+                raise TransientTaskError(
+                    f"Web search provider returned HTTP {status_code}.",
+                    retry_after=(
+                        str(error["retry_after"])
+                        if error.get("retry_after") is not None
+                        else None
+                    ),
+                )
+            if isinstance(status_code, int) and status_code >= 400:
+                raise PermanentTaskError(
+                    f"Web search provider returned HTTP {status_code}."
+                )
+            warnings.append("Web search returned a provider error.")
+        stats = report.stats
+        return {
+            "step": "web_search",
+            "counts": {
+                name: value
+                for name, value in stats.items()
+                if isinstance(value, int) and not isinstance(value, bool)
+            },
+            "warnings": warnings,
+        }
+
+    result = _execute_idempotently(
+        self,
+        run_id,
+        f"web_search:{run_id}",
+        "web_search",
+        operation,
+    )
+    try:
+        complete_step(run_id, "web_search")
+        if result.get("warnings"):
+            append_warnings(run_id, result["warnings"])
+        _schedule_enrichment(run_id)
+    except Exception as exc:
+        fail_run(run_id, f"dispatch:enrichment:{run_id}", "website_enrichment", exc)
+        raise
+    return result
+
+
+@app.task(
+    bind=True,
+    base=OrchestrationTask,
+    name="apps.enrichment.tasks.enrich_company_task",
+)
+def enrich_company_task(
+    self: OrchestrationTask,
+    run_id: str,
+    company_id: str,
+) -> dict[str, object]:
+    run = AgentRun.objects.get(pk=run_id)
+    company = Company.objects.get(pk=company_id)
+    simulation = run.input_data.get("mode") == "simulated"
+
+    def operation() -> dict[str, object]:
+        client = SimulatedWebsiteClient(company) if simulation else None
+        report = CompanyEnrichmentService().enrich(
+            [company],
+            client=client,
+            simulation=simulation,
+        )
+        warnings = []
+        for error in report.errors:
+            if error.get("retryable") is True:
+                raise TransientTaskError(
+                    "Website enrichment encountered a transient HTTP error.",
+                    retry_after=(
+                        str(error["retry_after"])
+                        if error.get("retry_after") is not None
+                        else None
+                    ),
+                )
+            status_code = error.get("status_code")
+            if status_code == 429 or (
+                isinstance(status_code, int) and status_code >= 500
+            ):
+                raise TransientTaskError(
+                    f"Website enrichment returned HTTP {status_code}.",
+                    retry_after=(
+                        str(error["retry_after"])
+                        if error.get("retry_after") is not None
+                        else None
+                    ),
+                )
+            warnings.append("A website page was skipped during enrichment.")
+        return {
+            "step": "website_enrichment",
+            "counts": {
+                name: value
+                for name, value in report.stats.items()
+                if isinstance(value, int) and not isinstance(value, bool)
+            },
+            "warnings": warnings,
+        }
+
+    return _execute_idempotently(
+        self,
+        run_id,
+        f"enrich:{run_id}:{company_id}",
+        "website_enrichment",
+        operation,
+    )
+
+
+@app.task(
+    bind=True,
+    base=OrchestrationTask,
+    name="apps.enrichment.tasks.detect_company_signals_task",
+)
+def detect_company_signals_task(
+    self: OrchestrationTask,
+    run_id: str,
+    company_id: str,
+    campaign_segment: str,
+) -> dict[str, object]:
+    run = AgentRun.objects.get(pk=run_id)
+    company = Company.objects.get(pk=company_id)
+    campaign = Campaign.objects.get(segment=campaign_segment, enabled=True)
+    simulation = run.input_data.get("mode") == "simulated"
+
+    def operation() -> dict[str, object]:
+        report = SignalDetectionService().process(
+            company=company,
+            campaign=campaign,
+            simulation=simulation,
+        )
+        return {
+            "step": "signal_detection",
+            "counts": report.stats,
+            "warnings": (
+                ["Some source records were rejected by signal validation."]
+                if report.stats["records_rejected"] or report.stats["facts_rejected"]
+                else []
+            ),
+        }
+
+    return _execute_idempotently(
+        self,
+        run_id,
+        f"signals:{run_id}:{company_id}:{campaign_segment}",
+        "signal_detection",
+        operation,
+    )
+
+
+@app.task(
+    bind=True,
+    base=OrchestrationTask,
+    name="apps.enrichment.tasks.update_execution_statistics_task",
+)
+def update_execution_statistics_task(
+    self: OrchestrationTask,
+    run_id: str,
+    step: str,
+    finalize: bool = False,
+) -> dict[str, object]:
+    del self
+    run = AgentRun.objects.get(pk=run_id)
+    run_data = run.result_data if isinstance(run.result_data, dict) else {}
+    steps = run_data.get("steps", {})
+    step_data = steps.get(step, {}) if isinstance(steps, dict) else {}
+    if not isinstance(step_data, dict) or step_data.get("status") not in {
+        "disabled",
+        "skipped",
+    }:
+        complete_step(run_id, step)
+    if step == "website_enrichment":
+        sources = _string_list(run.input_data.get("sources"))
+        if run.input_data.get("dry_run"):
+            set_step_status(run_id, "signal_detection", "skipped", current=False)
+            finalize_run(run_id)
+        elif "website" not in sources:
+            set_step_status(run_id, "signal_detection", "disabled", current=False)
+            finalize_run(run_id)
+        elif "signals" not in sources:
+            set_step_status(run_id, "signal_detection", "disabled", current=False)
+            finalize_run(run_id)
+        else:
+            _schedule_signal_detection(run_id)
+    elif step == "signal_detection" or finalize:
+        if not finalize_run(run_id):
+            logger.warning(
+                "AgentRun finalization deferred because work remains run=%s",
+                run_id,
+            )
+    return {"run_id": run_id, "step": step, "finalized": finalize}
+
+
+def continue_after_discovery(run_id: str) -> None:
+    run = AgentRun.objects.get(pk=run_id)
+    if "web_search" in _string_list(run.input_data.get("sources")):
+        set_step_status(run_id, "web_search", "pending")
+        search_campaigns_task.apply_async(
+            args=[run_id],
+            queue="research",
+        )
+        return
+    set_step_status(run_id, "web_search", "disabled", current=False)
+    _schedule_enrichment(run_id)
+
+
+def _schedule_enrichment(run_id: str) -> None:
+    run = AgentRun.objects.get(pk=run_id)
+    data = run.result_data if isinstance(run.result_data, dict) else {}
+    if "website" not in _string_list(run.input_data.get("sources")):
+        set_step_status(run_id, "website_enrichment", "disabled", current=False)
+        set_step_status(run_id, "signal_detection", "disabled", current=False)
+        update_execution_statistics_task.apply_async(
+            args=[run_id, "website_enrichment", True],
+            queue="research",
+        )
+        return
+    if run.input_data.get("dry_run"):
+        set_step_status(run_id, "website_enrichment", "skipped", current=False)
+        set_step_status(run_id, "signal_detection", "skipped", current=False)
+        update_execution_statistics_task.apply_async(
+            args=[run_id, "website_enrichment", True],
+            queue="research",
+        )
+        return
+
+    company_ids = _string_list(data.get("company_ids"))
+    if not company_ids:
+        update_execution_statistics_task.apply_async(
+            args=[run_id, "website_enrichment"],
+            queue="research",
+        )
+        return
+
+    set_step_status(run_id, "website_enrichment", "running")
+    header = group(
+        enrich_company_task.s(run_id, company_id) for company_id in company_ids
+    )
+    chord(header, update_execution_statistics_task.si(run_id, "website_enrichment"))(
+        queue="research"
+    )
+
+
+def _schedule_signal_detection(run_id: str) -> None:
+    run = AgentRun.objects.get(pk=run_id)
+    data = run.result_data if isinstance(run.result_data, dict) else {}
+    sources = _string_list(run.input_data.get("sources"))
+    if "signals" not in sources or "website" not in sources:
+        set_step_status(run_id, "signal_detection", "disabled", current=False)
+        update_execution_statistics_task.apply_async(
+            args=[run_id, "signal_detection", True],
+            queue="research",
+        )
+        return
+
+    company_campaigns = data.get("company_campaigns", {})
+    if not isinstance(company_campaigns, dict):
+        company_campaigns = {}
+    signatures = []
+    for company_id, campaigns in company_campaigns.items():
+        if not isinstance(company_id, str) or not isinstance(campaigns, list):
+            continue
+        for campaign in campaigns:
+            if isinstance(campaign, str):
+                signatures.append(
+                    detect_company_signals_task.s(run_id, company_id, campaign)
+                )
+
+    if not signatures:
+        update_execution_statistics_task.apply_async(
+            args=[run_id, "signal_detection", True],
+            queue="research",
+        )
+        return
+    set_step_status(run_id, "signal_detection", "running")
+    chord(
+        group(signatures),
+        update_execution_statistics_task.si(
+            run_id,
+            "signal_detection",
+            True,
+        ),
+    )(queue="research")
+
+
+def _execute_idempotently(
+    task: OrchestrationTask,
+    run_id: str,
+    key: str,
+    step: str,
+    operation: Any,
+) -> dict[str, object]:
+    claim = claim_task(run_id, key, step, task_name=task.name)
+    if claim.status == "completed":
+        return claim.result or {}
+    if claim.status == "busy":
+        error = TransientTaskError("An equivalent task is still running.")
+        if task.request.retries >= MAX_AUTOMATIC_RETRIES:
+            fail_run(run_id, key, step, error)
+            raise error
+        raise task.retry(
+            exc=error,
+            countdown=max(1, claim.retry_after_seconds),
+            max_retries=MAX_AUTOMATIC_RETRIES,
+        )
+    try:
+        result = operation()
+    except (TransientTaskError, ConnectionError, TimeoutError, OperationalError) as exc:
+        error = (
+            exc
+            if isinstance(exc, TransientTaskError)
+            else TransientTaskError(f"Transient {type(exc).__name__}.")
+        )
+        return _retry_task(task, run_id, key, step, error)
+    except SoftTimeLimitExceeded:
+        return _retry_task(
+            task,
+            run_id,
+            key,
+            step,
+            TransientTaskError("Task exceeded its soft time limit."),
+        )
+    except Exception as exc:
+        fail_run(run_id, key, step, exc)
+        logger.error(
+            "Agent task failed run=%s task=%s error_type=%s",
+            run_id,
+            task.name,
+            type(exc).__name__,
+        )
+        raise
+    result["step"] = step
+    return complete_task(run_id, key, result)
+
+
+def _retry_task(
+    task: OrchestrationTask,
+    run_id: str,
+    key: str,
+    step: str,
+    error: TransientTaskError,
+) -> dict[str, object]:
+    mark_task_retrying(run_id, key, error)
+    if task.request.retries >= MAX_AUTOMATIC_RETRIES:
+        fail_run(run_id, key, step, error)
+        logger.error(
+            "Agent task exhausted retries run=%s task=%s",
+            run_id,
+            task.name,
+        )
+        raise error
+    countdown = _retry_countdown(task.request.retries, error.retry_after)
+    raise task.retry(
+        exc=error,
+        countdown=countdown,
+        max_retries=MAX_AUTOMATIC_RETRIES,
+    )
+
+
+def _retry_countdown(retries: int, retry_after: str | None) -> float:
+    exponential = min(5 * (2**retries), 60)
+    countdown = exponential + random.uniform(0, exponential * 0.25)
+    if retry_after:
+        try:
+            requested_delay = max(0.0, float(retry_after))
+        except ValueError:
+            try:
+                retry_time = parsedate_to_datetime(retry_after)
+                if retry_time.tzinfo is None:
+                    retry_time = retry_time.replace(tzinfo=UTC)
+                requested_delay = max(
+                    0.0,
+                    (retry_time - datetime.now(UTC)).total_seconds(),
+                )
+            except (TypeError, ValueError, OverflowError):
+                requested_delay = 0.0
+        countdown = max(countdown, requested_delay)
+    return countdown
+
+
+def _regions(values: object) -> list[DiscoveryRegion]:
+    if not isinstance(values, list):
+        raise PermanentTaskError("AgentRun regions must be a list.")
+    try:
+        return [DiscoveryRegion(value) for value in values]
+    except ValueError as exc:
+        raise PermanentTaskError("AgentRun contains an invalid region.") from exc
+
+
+def _string_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]

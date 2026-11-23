@@ -38,11 +38,17 @@ class WebSearchProviderError(RuntimeError):
         status_code: int | None = None,
         retry_after: str | None = None,
         quota_headers: dict[str, str] | None = None,
+        retryable: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retry_after = retry_after
         self.quota_headers = quota_headers or {}
+        self.retryable = (
+            retryable
+            or status_code == 429
+            or (status_code is not None and status_code >= 500)
+        )
 
 
 class SimulatedCompanySource:
