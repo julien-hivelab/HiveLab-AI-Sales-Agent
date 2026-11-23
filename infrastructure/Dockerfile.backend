@@ -1,0 +1,22 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DEFAULT_TIMEOUT=180
+
+WORKDIR /app/backend
+
+COPY backend/ ./
+
+RUN --mount=type=cache,target=/root/.cache/pip pip install .
+
+RUN groupadd --system --gid 10001 hivelab \
+    && useradd --system --uid 10001 --gid hivelab \
+        --home-dir /app --no-create-home --shell /usr/sbin/nologin hivelab \
+    && chown -R hivelab:hivelab /app/backend
+
+USER 10001:10001
+
+EXPOSE 8000
+
+CMD ["python", "manage.py", "runserver", "0.0.0.0:8000"]
