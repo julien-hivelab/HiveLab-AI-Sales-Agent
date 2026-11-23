@@ -80,11 +80,16 @@ class PermanentTaskError(OrchestrationError):
     pass
 
 
+class StaleTaskClaim(OrchestrationError):
+    pass
+
+
 @dataclass(frozen=True)
 class TaskClaim:
     status: str
     result: dict[str, object] | None = None
     retry_after_seconds: int = 0
+    lease_generation: int | None = None
 
 
 def new_run_state(sources: list[str]) -> dict[str, object]:
@@ -150,11 +155,13 @@ def claim_task(
         attempts = 0
         if isinstance(entry, dict):
             attempts = int(entry.get("attempts", 0))
+        lease_generation = attempts + 1
         ledger[key] = {
             "step": step,
             "task_name": task_name,
             "status": "running",
-            "attempts": attempts + 1,
+            "attempts": lease_generation,
+            "lease_generation": lease_generation,
             "started_at": now.isoformat(),
             "lease_until": (now + timedelta(seconds=TASK_LEASE_SECONDS)).isoformat(),
         }
@@ -176,13 +183,15 @@ def claim_task(
                 "error_message",
             ]
         )
-    return TaskClaim(status="claimed")
+    return TaskClaim(status="claimed", lease_generation=lease_generation)
 
 
 def complete_task(
     run_id: str,
     key: str,
     result: dict[str, object],
+    *,
+    lease_generation: int,
 ) -> dict[str, object]:
     with transaction.atomic():
         run = AgentRun.objects.select_for_update().get(pk=run_id)
@@ -192,6 +201,12 @@ def complete_task(
         if isinstance(entry, dict) and entry.get("status") == "completed":
             saved_result = entry.get("result")
             return saved_result if isinstance(saved_result, dict) else {}
+        if (
+            not isinstance(entry, dict)
+            or entry.get("status") != "running"
+            or entry.get("lease_generation") != lease_generation
+        ):
+            raise StaleTaskClaim("Task no longer owns the current lease.")
 
         step = str(result.get("step") or (entry or {}).get("step", "unknown"))
         stored_result = deepcopy(result)
@@ -219,14 +234,24 @@ def complete_task(
         return stored_result
 
 
-def mark_task_retrying(run_id: str, key: str, error: Exception) -> None:
+def mark_task_retrying(
+    run_id: str,
+    key: str,
+    error: Exception,
+    *,
+    lease_generation: int,
+) -> None:
     with transaction.atomic():
         run = AgentRun.objects.select_for_update().get(pk=run_id)
         data = _result_data(run)
         ledger = _mapping(data, "task_ledger")
         entry = ledger.get(key)
-        if not isinstance(entry, dict):
-            return
+        if (
+            not isinstance(entry, dict)
+            or entry.get("status") != "running"
+            or entry.get("lease_generation") != lease_generation
+        ):
+            raise StaleTaskClaim("Task no longer owns the current lease.")
         entry["status"] = "retrying"
         entry["last_error"] = safe_error(error)
         entry.pop("lease_until", None)
@@ -234,17 +259,30 @@ def mark_task_retrying(run_id: str, key: str, error: Exception) -> None:
         run.save(update_fields=["result_data"])
 
 
-def fail_run(run_id: str, key: str, step: str, error: Exception) -> None:
+def fail_run(
+    run_id: str,
+    key: str,
+    step: str,
+    error: Exception,
+    *,
+    lease_generation: int | None = None,
+) -> bool:
     message = safe_error(error)
     with transaction.atomic():
         run = AgentRun.objects.select_for_update().filter(pk=run_id).first()
         if run is None:
-            return
+            return False
         if run.status in {AgentRun.Status.COMPLETED, AgentRun.Status.FAILED}:
-            return
+            return False
         data = _result_data(run)
         ledger = _mapping(data, "task_ledger")
         entry = ledger.get(key)
+        if lease_generation is not None and (
+            not isinstance(entry, dict)
+            or entry.get("status") != "running"
+            or entry.get("lease_generation") != lease_generation
+        ):
+            raise StaleTaskClaim("Task no longer owns the current lease.")
         attempts = int(entry.get("attempts", 1)) if isinstance(entry, dict) else 1
         ledger[key] = {
             **(entry if isinstance(entry, dict) else {}),
@@ -276,6 +314,7 @@ def fail_run(run_id: str, key: str, step: str, error: Exception) -> None:
                 "error_message",
             ]
         )
+        return True
 
 
 def set_step_status(

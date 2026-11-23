@@ -5,7 +5,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 from celery import chord, group
-from celery.exceptions import SoftTimeLimitExceeded
+from celery.exceptions import Ignore, SoftTimeLimitExceeded
 from django.db import OperationalError
 
 from apps.audit.models import AgentRun
@@ -13,6 +13,7 @@ from apps.audit.orchestration import (
     MAX_AUTOMATIC_RETRIES,
     OrchestrationTask,
     PermanentTaskError,
+    StaleTaskClaim,
     TransientTaskError,
     append_warnings,
     claim_task,
@@ -376,13 +377,20 @@ def _execute_idempotently(
     if claim.status == "busy":
         error = TransientTaskError("An equivalent task is still running.")
         if task.request.retries >= MAX_AUTOMATIC_RETRIES:
-            fail_run(run_id, key, step, error)
-            raise error
+            logger.warning(
+                "Ignoring duplicate task after retry limit run=%s task=%s",
+                run_id,
+                task.name,
+            )
+            raise Ignore()
         raise task.retry(
             exc=error,
             countdown=max(1, claim.retry_after_seconds),
             max_retries=MAX_AUTOMATIC_RETRIES,
         )
+    if claim.lease_generation is None:
+        raise RuntimeError("Claimed task is missing its lease generation.")
+    lease_generation = claim.lease_generation
     try:
         result = operation()
     except (TransientTaskError, ConnectionError, TimeoutError, OperationalError) as exc:
@@ -391,7 +399,14 @@ def _execute_idempotently(
             if isinstance(exc, TransientTaskError)
             else TransientTaskError(f"Transient {type(exc).__name__}.")
         )
-        return _retry_task(task, run_id, key, step, error)
+        return _retry_task(
+            task,
+            run_id,
+            key,
+            step,
+            error,
+            lease_generation,
+        )
     except SoftTimeLimitExceeded:
         return _retry_task(
             task,
@@ -399,9 +414,24 @@ def _execute_idempotently(
             key,
             step,
             TransientTaskError("Task exceeded its soft time limit."),
+            lease_generation,
         )
     except Exception as exc:
-        fail_run(run_id, key, step, exc)
+        try:
+            fail_run(
+                run_id,
+                key,
+                step,
+                exc,
+                lease_generation=lease_generation,
+            )
+        except StaleTaskClaim:
+            logger.info(
+                "Ignoring failure from stale task owner run=%s task=%s",
+                run_id,
+                task.name,
+            )
+            raise Ignore() from exc
         logger.error(
             "Agent task failed run=%s task=%s error_type=%s",
             run_id,
@@ -410,7 +440,20 @@ def _execute_idempotently(
         )
         raise
     result["step"] = step
-    return complete_task(run_id, key, result)
+    try:
+        return complete_task(
+            run_id,
+            key,
+            result,
+            lease_generation=lease_generation,
+        )
+    except StaleTaskClaim as exc:
+        logger.info(
+            "Ignoring result from stale task owner run=%s task=%s",
+            run_id,
+            task.name,
+        )
+        raise Ignore() from exc
 
 
 def _retry_task(
@@ -419,10 +462,38 @@ def _retry_task(
     key: str,
     step: str,
     error: TransientTaskError,
+    lease_generation: int,
 ) -> dict[str, object]:
-    mark_task_retrying(run_id, key, error)
+    try:
+        mark_task_retrying(
+            run_id,
+            key,
+            error,
+            lease_generation=lease_generation,
+        )
+    except StaleTaskClaim as exc:
+        logger.info(
+            "Ignoring retry from stale task owner run=%s task=%s",
+            run_id,
+            task.name,
+        )
+        raise Ignore() from exc
     if task.request.retries >= MAX_AUTOMATIC_RETRIES:
-        fail_run(run_id, key, step, error)
+        try:
+            fail_run(
+                run_id,
+                key,
+                step,
+                error,
+                lease_generation=lease_generation,
+            )
+        except StaleTaskClaim as exc:
+            logger.info(
+                "Ignoring exhausted retry from stale task owner run=%s task=%s",
+                run_id,
+                task.name,
+            )
+            raise Ignore() from exc
         logger.error(
             "Agent task exhausted retries run=%s task=%s",
             run_id,

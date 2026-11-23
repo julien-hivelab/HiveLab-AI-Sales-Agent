@@ -1,163 +1,254 @@
-# Hive Lab AI Sales Agent — Sprint 1
+# Hive Lab AI Sales Agent — Sprint 2
 
-Fondations techniques d’une application Django de prospection B2B pour Hive Lab,
-intégrateur Odoo en Belgique. Le périmètre de départ est la Wallonie et Bruxelles.
+Pipeline de découverte B2B pour la Wallonie et Bruxelles : import de données,
+déduplication d'entreprises, recherche web, enrichissement de sites autorisés,
+extraction de faits, détection de signaux et suivi des exécutions `AgentRun`.
+
+Le fonctionnement par défaut est simulé. Le projet n'est pas autorisé ni validé
+pour la prospection réelle : les fournisseurs, leurs droits d'utilisation et les
+obligations de conservation doivent être vérifiés avant toute activation réelle.
 
 ## Architecture
 
-- `backend/config` centralise les paramètres Django, les URLs et la configuration Celery.
-- `backend/apps` sépare les entreprises, campagnes, sources, signaux, qualifications,
-  exécutions agent et API.
-- Les services métier isolent la déduplication et la qualification des modèles et vues.
-- PostgreSQL est utilisé sous Docker Compose. SQLite reste disponible pour travailler
-  et tester localement sans service externe.
-- L’API utilise l’authentification de session Django et refuse l’accès métier sans
-  utilisateur authentifié. Seul `/api/health/` est public.
-- Les modules `contacts`, `enrichment`, `outreach`, `integrations` et `compliance`
-  sont des points d’extension documentés, sans intégrations actives.
+- `backend/config` regroupe les paramètres Django, l'API et Celery.
+- `backend/apps` sépare les entreprises, campagnes, sources, signaux, exécutions,
+  services métier et endpoints.
+- PostgreSQL est utilisé par les services Docker; SQLite reste disponible pour un
+  développement local sans services externes.
+- Le worker consomme `discovery` et `research`. `outreach` reste inutilisée.
+- Les données de démonstration et les fournisseurs simulés sont déterministes. Les
+  signaux simulés restent `unverified`; aucune recherche LLM ou tâche email n'est
+  effectuée.
 
-## Prérequis
+## Prérequis et installation Windows
 
-- Python 3.12+
-- Docker avec Docker Compose (pour le démarrage conteneurisé)
-- PowerShell ou un terminal compatible
+- Python 3.12 ou ultérieur.
+- Docker Desktop et Docker Compose pour l'environnement PostgreSQL/Redis.
+- PowerShell.
 
-## Configuration locale
-
-Depuis `backend/`, installer le projet et les outils de développement :
+À la racine du dépôt, créer l'environnement avec Python 3.12 ou ultérieur
+(adapter `-3.12` à la version installée) puis utiliser son interpréteur
+explicitement pour toutes les commandes Python :
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -e ".[dev]"
+py -3.12 -m venv backend\.venv
+.\backend\.venv\Scripts\python.exe -m pip install -e "backend[dev]"
+.\backend\.venv\Scripts\python.exe -m django --version
 ```
 
-Sans variable `DB_ENGINE=postgresql`, Django utilise SQLite dans `backend/db.sqlite3`.
-Pour PostgreSQL/Docker, créer le fichier `.env` à partir de `.env.example`, puis
-remplacer les valeurs de démonstration par des secrets locaux.
-Les variables `.env` ne sont pas chargées automatiquement en installation locale :
-les définir dans l'environnement du processus pour utiliser PostgreSQL. Une valeur
-`DB_ENGINE` inconnue provoque une erreur. La configuration de production exige
-explicitement `DB_ENGINE=postgresql` et un `DJANGO_SECRET_KEY` différent des
-valeurs d'exemple.
+Dans VS Code, sélectionner `backend\.venv\Scripts\python.exe` comme interpréteur
+du workspace. Ne pas modifier les paramètres globaux. Les commandes de ce README
+utilisent toujours cet interpréteur; dans un conteneur, utiliser le Python du
+conteneur.
 
-## Démarrage avec Docker Compose
+Le projet accepte Python `>=3.12`. Lors de la validation S2-10, l'environnement
+Windows utilisait Python 3.13.9 et Docker Python 3.12.16; les deux satisfont cette
+contrainte. Les dépendances de `pyproject.toml` sont des plages de versions, pas un
+verrouillage exact. La comparaison de cette validation a également relevé
+`redis-py` 8.1.0 dans le venv et 8.2.0 dans Docker. Aucun changement de version n'a
+été appliqué pour cette seule différence. Pour reproduire strictement un
+environnement, maintenir un lockfile ou des contraintes générées et comparer les
+versions du venv et du conteneur avant les validations.
 
-À la racine du projet :
+## Configuration et migrations
+
+Sans `DB_ENGINE=postgresql`, Django utilise `backend\db.sqlite3`. Toute valeur
+`DB_ENGINE` inconnue est refusée; la configuration de production exige PostgreSQL
+et un secret non-exemple. Compose charge `.env`; une exécution Django locale ne le
+charge pas automatiquement. Définir les variables requises dans l'environnement
+du processus local ou exécuter les commandes dans les services Compose.
+
+Pour le développement local :
 
 ```powershell
 Copy-Item .env.example .env
-# Modifier les valeurs secrètes locales dans .env avant le démarrage.
-docker compose -p hivelab-sales-agent --env-file .env -f infrastructure/docker-compose.yml up --build
+# Remplacer les valeurs de démonstration par des valeurs locales.
+.\backend\.venv\Scripts\python.exe backend\manage.py migrate
+.\backend\.venv\Scripts\python.exe backend\manage.py check
+.\backend\.venv\Scripts\python.exe backend\manage.py seed_campaigns
 ```
 
-L’API est exposée sur <http://localhost:8000>. Le service API applique les migrations
-au démarrage. Compose impose PostgreSQL pour l'API et le worker, et PostgreSQL
-conserve ses données dans le volume `postgres_data`. Compose utilise le serveur de
-développement Django; il n'est pas une configuration de déploiement production.
+`seed_campaigns` initialise les campagnes `odoo`, `retail` et `industry` sans
+écraser leurs paramètres personnalisés. Les taxonomies et mots-clés sont
+configurables sur chaque campagne; les catégories de signaux personnalisées sont
+conservées lors du réensemencement.
 
-## Migrations et campagnes
-
-Depuis `backend/` après activation de l’environnement virtuel :
+Vérifier que les migrations correspondent aux modèles :
 
 ```powershell
-python manage.py migrate
-python manage.py seed_campaigns
+.\backend\.venv\Scripts\python.exe backend\manage.py makemigrations --check --dry-run
 ```
 
-`seed_campaigns` est idempotente et initialise les segments `odoo`, `retail` et
-`industry`, sans modifier les campagnes déjà présentes. En mode Compose :
+## Démarrage Docker
+
+À la racine, créer puis renseigner `.env`. Le nom de projet Compose est toujours
+`hivelab-sales-agent` :
 
 ```powershell
-docker compose -p hivelab-sales-agent --env-file .env -f infrastructure/docker-compose.yml exec api python manage.py seed_campaigns
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml up --build -d
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml ps
 ```
 
-## Orchestration de découverte
+L'API est disponible sur <http://localhost:8000>. Le service API applique les
+migrations à son démarrage. PostgreSQL conserve ses données dans le volume
+`postgres_data`; ne pas utiliser `down -v` pour un arrêt ordinaire.
+La commande Compose utilise le serveur Django de développement, pas une
+configuration de déploiement.
 
-Le worker consomme les queues `discovery` et `research`; aucune tâche `outreach`
-n'est lancée. Le mode `simulated`, activé par défaut, utilise uniquement les
-fournisseurs synthétiques. Le mode `configured` utilise les fournisseurs configurés;
-la recherche Brave et l'enrichissement de sites restent soumis à leurs activations
-et autorisations explicites.
+## Import BCE local
 
-Depuis la racine du dépôt, lancer une exécution asynchrone :
+Seuls des fichiers locaux dont la provenance et les droits sont connus doivent
+être importés. Le format accepté et les colonnes sont définis par le service
+`import_bce_csv`. Utiliser d'abord un aperçu sans écriture :
 
 ```powershell
-docker compose -p hivelab-sales-agent --env-file .env -f infrastructure/docker-compose.yml exec api python manage.py orchestrate_discovery --campaign odoo retail industry --region wallonia brussels --limit 50 --sources discovery web_search website signals --mode simulated
+.\backend\.venv\Scripts\python.exe backend\manage.py import_bce_csv .\data\synthetic_bce.csv --dry-run
 ```
 
-Ajouter `--dry-run` pour ne créer ni modifier aucune entreprise, unité,
-provenance ou signal. Consulter ou reprendre une exécution avec son UUID :
+Importer ensuite le fichier autorisé avec un identifiant stable de source :
 
 ```powershell
-docker compose -p hivelab-sales-agent --env-file .env -f infrastructure/docker-compose.yml exec api python manage.py orchestrate_discovery --status <RUN_ID>
-docker compose -p hivelab-sales-agent --env-file .env -f infrastructure/docker-compose.yml exec api python manage.py orchestrate_discovery --resume <RUN_ID>
+.\backend\.venv\Scripts\python.exe backend\manage.py import_bce_csv .\data\synthetic_bce.csv --source-id bce-synthetic-2026 --source-date 2026-01-15 --batch-size 100
 ```
+
+Le chemin ci-dessus est un exemple : le dépôt ne fournit pas de copie réelle de la
+BCE. L'import valide les numéros BCE, traite les fichiers par lots, conserve la
+provenance et déduplique les réimports. `--resume` reprend l'import échoué du même
+fichier; `--limit` borne les lignes traitées.
+
+## Recherche, enrichissement et signaux
+
+`discover_prospects` utilise la source d'entreprises simulée locale :
+
+```powershell
+.\backend\.venv\Scripts\python.exe backend\manage.py discover_prospects --campaign odoo retail industry --region wallonia brussels --limit 50 --dry-run
+```
+
+La recherche web simulée produit des résultats non vérifiés et conserve leur
+provenance; elle ne crée pas d'entreprise ni de signal. L'enrichissement n'accède
+qu'aux pages permises par la configuration et les garde-fous HTTP/SSRF. La
+détection déterministe transforme les faits exploitables en signaux avec extrait,
+règle, source et statut de vérification. Une URL valide ou un extrait de résultat
+de recherche ne constitue pas à lui seul une preuve vérifiée.
+
+## Lancer et suivre un AgentRun
+
+Le mode simulé est le mode recommandé et n'appelle aucun fournisseur externe. Le
+worker Docker consomme seulement `discovery` et `research`.
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec api python manage.py orchestrate_discovery --campaign odoo retail industry --region wallonia brussels --limit 50 --sources discovery web_search website signals --mode simulated
+```
+
+Ajouter `--dry-run` pour évaluer la découverte sans créer ou modifier d'entreprise,
+d'unité, de provenance ou de signal :
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec api python manage.py orchestrate_discovery --campaign odoo --region wallonia brussels --limit 50 --sources discovery web_search website signals --mode simulated --dry-run
+```
+
+Consulter l'état d'une exécution ou reprendre une exécution interrompue :
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec api python manage.py orchestrate_discovery --status <RUN_ID>
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec api python manage.py orchestrate_discovery --resume <RUN_ID>
+```
+
+Une exécution terminée ne peut pas être reprise. La reprise utilise le registre
+d'idempotence et les baux de tâches. Chaque prise de bail incrémente une génération
+qui empêche un ancien propriétaire de compléter, faire échouer ou relancer la tâche
+après qu'un nouveau propriétaire l'a reprise. Ce fencing applicatif est distinct
+de la redélivrance Redis après perte d'acquittement.
+
+### Lire les statistiques
+
+Les étapes enregistrent séparément les candidats lus, filtrés, rejetés,
+ambigus/doublons, entreprises créées ou mises à jour, unités, résultats web,
+pages, faits, signaux, avertissements et erreurs. `ambiguous` peut se recouper
+avec `rejected` lorsqu'une identité est insuffisante; les compteurs d'étapes sont
+des mesures d'activité, pas nécessairement des catégories disjointes à sommer.
+Une même observation réimportée met à jour son enregistrement; deux sources
+distinctes gardent chacune leur provenance.
 
 ## Tests et qualité
 
-Depuis `backend/` :
+Depuis la racine :
 
 ```powershell
-pytest
-ruff check .
-ruff format --check .
+.\backend\.venv\Scripts\python.exe -m pytest backend\apps\tests
+.\backend\.venv\Scripts\python.exe -m ruff check backend
+.\backend\.venv\Scripts\python.exe -m ruff format --check backend
 ```
 
-Les tests utilisent des données synthétiques et aucun appel réseau réel. Sans
-configuration PostgreSQL, pytest utilise SQLite; avec les variables PostgreSQL, il
-crée une base de test et l'utilisateur PostgreSQL doit disposer de ce droit. Les
-tests Redis/Celery de bout en bout sont activés avec `S2_CELERY_INTEGRATION=1` et un
-broker/result backend Redis accessibles; ils consomment uniquement `discovery` et
-`research`.
+Avec PostgreSQL, l'utilisateur doit pouvoir créer une base temporaire de test. Sans
+configuration PostgreSQL, les tests locaux utilisent SQLite; les tests de
+concurrence et de comportement PostgreSQL doivent être exécutés contre PostgreSQL.
+Les tests Celery/Redis de bout en bout sont activés avec
+`S2_CELERY_INTEGRATION=1` et un broker/result backend Redis accessible. Le test
+isolé de crash worker utilise `S2_CELERY_CRASH_INTEGRATION=1`, le projet Compose,
+un Redis temporaire et un worker de test distinct; il ne doit jamais interrompre
+le worker applicatif.
 
-Le test de crash réel est activé séparément avec `S2_CELERY_CRASH_INTEGRATION=1`.
-Il nécessite le projet Compose actif, `.env`, un Redis temporaire nommé
-`hivelab-audit-redis` sur le réseau `hivelab-sales-agent_default`, exposé en loopback
-sur un port autre que `6379`, ainsi qu'un proxy loopback vers PostgreSQL pour que le
-venv Windows puisse créer sa base de test. Le test démarre et interrompt uniquement
-ses propres conteneurs worker; les délais de visibilité et de bail sont raccourcis
-dans ce test isolé.
+### Repère de performance S2-10
 
-Les migrations de contraintes refusent les données existantes non conformes : par
-exemple, un numéro BCE non normalisé ou une version de scoring égale à zéro doit
-être corrigé avant `migrate`. Le service `CompanyService` valide le numéro BCE
-et sa clé. Les écritures ORM directes contournent les validateurs Django : la base
-vérifie la forme canonique et l'unicité, mais pas la clé de contrôle BCE.
-Un signal exige une URL HTTP(S) directe sur son `SourceRecord` et ne peut pas
-référencer une source rattachée à une autre entreprise. Une source sans entreprise
-reste autorisée. Ces règles sont protégées en base, y compris lors de modifications
-ultérieures de la source; l'accessibilité réelle de l'URL n'est pas vérifiée.
+Sur la base PostgreSQL temporaire de test, une mesure synthétique a inséré des
+entreprises par lots de 500 puis les a lues avec une pagination de 20 éléments.
+Une seule exécution a donné :
 
-## Endpoints
+| Entreprises | Durée insertion + lecture | Débit observé | Requêtes SQL | Pages | Pic Python `tracemalloc` |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 0,041 s | 2 454/s | 8 | 5 | 0,15 MiB |
+| 1 000 | 0,283 s | 3 534,5/s | 56 | 50 | 0,73 MiB |
+| 10 000 | 4,655 s | 2 148,4/s | 560 | 500 | 2,15 MiB |
+
+La reprise d'un bail expiré a pris 4,93 ms dans cette mesure. Ces chiffres
+concernent l'insertion et la lecture paginée de lignes `Company`, pas une exécution
+complète de découverte ni une capacité de production; `tracemalloc` ne mesure pas
+la mémoire totale du processus. Le test d'import CSV séparé traite 25 000 lignes
+synthétiques de façon incrémentale et vérifie un pic Python inférieur à 8 MiB.
+
+## Diagnostic Celery et PostgreSQL
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml ps
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml logs --tail 100 api worker postgres redis
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec postgres pg_isready
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec redis redis-cli ping
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec api python manage.py check
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec api python manage.py showmigrations
+```
+
+Si PostgreSQL n'est pas `healthy`, vérifier d'abord les logs et la configuration
+locale `.env`; ne pas supprimer son volume. Si Celery ne progresse pas, vérifier
+que le worker est sain, que ses queues sont `discovery,research`, que Redis répond
+`PONG`, puis consulter `--status <RUN_ID>` et les logs du worker. Un `AgentRun`
+échoué doit être repris explicitement avec `--resume` après correction de la cause.
+Ne pas relancer une découverte réelle comme méthode de diagnostic.
+
+## API
 
 | Méthode | Endpoint | Accès |
 | --- | --- | --- |
-| GET | `/api/health/` | Public, vérifie PostgreSQL/SQLite |
+| GET | `/api/health/` | Public, vérifie la base de données |
 | GET | `/api/campaigns/` | Authentifié, filtres et pagination |
 | GET | `/api/companies/` | Authentifié, filtres, recherche et pagination |
 | GET | `/api/companies/{id}/` | Authentifié |
 | GET | `/api/qualifications/` | Authentifié, filtres et pagination |
 | GET | `/api/agent-runs/` | Authentifié, filtres et pagination |
 
-L’authentification choisie est la session Django, adaptée à un dashboard web sur
-origine de confiance et compatible avec la protection CSRF Django. En développement,
-`python manage.py createsuperuser` puis `/admin/login/` permettent de créer une
-session. Il n'existe pas encore d'endpoint de connexion dédié au dashboard.
-Le cookie CSRF est HttpOnly : un futur frontend devra récupérer le jeton depuis
-une page ou un mécanisme CSRF prévu à cet effet, et non depuis le cookie.
+L'authentification est basée sur les sessions Django. Les endpoints métier exigent
+un utilisateur authentifié; `/api/health/` est le seul endpoint public. La création
+publique de prospects, les contacts, les emails, l'IA et `outreach` ne sont pas
+activés.
 
-## Limites du Sprint 1
+## Limites avant toute activation réelle
 
-Aucune connexion réelle BCE/fournisseur, collecte, appel IA, envoi d’email ou
-synchronisation Odoo n’est activée. Aucune création publique de prospect n’est
-exposée. L’envoi des premiers emails devra rester bloqué derrière une approbation
-humaine dans un sprint ultérieur.
-
-## Prochaines étapes
-
-1. Définir les sources de données et leurs règles de licence/conservation.
-2. Implémenter l’enrichissement avec traçabilité et contrôles de conformité.
-3. Ajouter le scoring versionné et son historique.
-4. Construire le workflow d’approbation humaine avant tout envoi.
-5. Ajouter des adaptateurs testables pour Odoo et les fournisseurs retenus.
+- Les fournisseurs externes, leurs conditions d'utilisation, licences et droits de
+  conservation restent à valider.
+- Aucun enrichissement réel ne doit être lancé avant activation explicite et
+  autorisation des domaines.
+- La simulation ne prouve ni l'exactitude d'une observation ni sa pertinence
+  commerciale. Aucun signal simulé ne doit être interprété comme une preuve réelle.
+- Aucun LLM, email, contact personnel ou traitement `outreach` n'est exécuté.
+- La détection des signaux est déterministe et peut manquer des formulations
+  implicites; les cas ambigus doivent rester non vérifiés ou être écartés.

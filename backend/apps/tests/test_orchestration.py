@@ -20,12 +20,14 @@ from apps.audit.orchestration import (
     SECRET_VALUE_RE,
     TASK_LEASE_SECONDS,
     OrchestrationTask,
+    StaleTaskClaim,
     TransientTaskError,
     claim_task,
     complete_step,
     complete_task,
     fail_run,
     finalize_run,
+    mark_task_retrying,
     new_run_state,
 )
 from apps.companies.models import Company
@@ -390,6 +392,40 @@ def test_real_redis_orchestration_dry_run_resume_and_retry(
     call_command("orchestrate_discovery", status=run.pk, stdout=status_output)
     assert json.loads(status_output.getvalue())["status"] == AgentRun.Status.COMPLETED
 
+    first_run_counts = {
+        "companies": Company.objects.count(),
+        "units": EstablishmentUnit.objects.count(),
+        "data_sources": DataSource.objects.count(),
+        "source_records": SourceRecord.objects.count(),
+        "signals": CompanySignal.objects.count(),
+    }
+    repeated = _launch_run(
+        campaign=["odoo", "retail", "industry"],
+        region=["wallonia", "brussels"],
+        limit=20,
+        sources=list(SOURCE_CHOICES),
+        mode="simulated",
+        dry_run=False,
+    )
+    repeated = _wait_for_run(str(repeated.pk))
+    assert repeated.status == AgentRun.Status.COMPLETED, repeated.error_message
+    assert Company.objects.count() == first_run_counts["companies"]
+    assert EstablishmentUnit.objects.count() == first_run_counts["units"]
+    assert DataSource.objects.count() == first_run_counts["data_sources"]
+    assert SourceRecord.objects.count() == first_run_counts["source_records"]
+    assert CompanySignal.objects.count() == first_run_counts["signals"]
+    assert repeated.result_data["steps"]["discovery"]["counters"]["created"] == 0
+    assert (
+        repeated.result_data["steps"]["website_enrichment"]["counters"][
+            "records_created"
+        ]
+        == 0
+    )
+    assert (
+        repeated.result_data["steps"]["signal_detection"]["counters"]["signals_created"]
+        == 0
+    )
+
     company_count = Company.objects.count()
     unit_count = EstablishmentUnit.objects.count()
     data_source_count = DataSource.objects.count()
@@ -635,12 +671,13 @@ def test_failed_child_keeps_run_failed_without_losing_successful_sibling_counts(
     run = _probe_run()
     successful_key = f"child:{run.pk}:success"
     failed_key = f"child:{run.pk}:failure"
-    claim_task(str(run.pk), successful_key, "probe")
+    successful_claim = claim_task(str(run.pk), successful_key, "probe")
     claim_task(str(run.pk), failed_key, "probe")
     complete_task(
         str(run.pk),
         successful_key,
         {"step": "probe", "counts": {"succeeded": 1}},
+        lease_generation=successful_claim.lease_generation,
     )
     fail_run(str(run.pk), failed_key, "probe", RuntimeError("child failed"))
 
@@ -650,6 +687,76 @@ def test_failed_child_keeps_run_failed_without_losing_successful_sibling_counts(
     assert run.result_data["task_ledger"][successful_key]["status"] == "completed"
     assert run.result_data["task_ledger"][failed_key]["status"] == "failed"
     assert run.result_data["steps"]["probe"]["counters"]["succeeded"] == 1
+
+
+def test_expired_lease_owner_cannot_overwrite_the_new_owner_result():
+    run = _probe_run()
+    key = f"child:{run.pk}:lease"
+    stale_claim = claim_task(str(run.pk), key, "probe")
+    with transaction.atomic():
+        run = AgentRun.objects.select_for_update().get(pk=run.pk)
+        run.result_data["task_ledger"][key]["lease_until"] = (
+            timezone.now() - timedelta(seconds=1)
+        ).isoformat()
+        run.save(update_fields=["result_data"])
+    current_claim = claim_task(str(run.pk), key, "probe")
+
+    with pytest.raises(StaleTaskClaim):
+        complete_task(
+            str(run.pk),
+            key,
+            {"step": "probe", "counts": {"stale_result": 1}},
+            lease_generation=stale_claim.lease_generation,
+        )
+    complete_task(
+        str(run.pk),
+        key,
+        {"step": "probe", "counts": {"current_result": 1}},
+        lease_generation=current_claim.lease_generation,
+    )
+
+    run.refresh_from_db()
+    assert run.result_data["task_ledger"][key]["result"]["counts"] == {
+        "current_result": 1
+    }
+    assert run.result_data["steps"]["probe"]["counters"] == {"current_result": 1}
+
+
+def test_stale_lease_owner_cannot_retry_or_fail_the_current_owner():
+    run = _probe_run()
+    key = f"child:{run.pk}:lease"
+    stale_claim = claim_task(str(run.pk), key, "probe")
+    with transaction.atomic():
+        run = AgentRun.objects.select_for_update().get(pk=run.pk)
+        run.result_data["task_ledger"][key]["lease_until"] = (
+            timezone.now() - timedelta(seconds=1)
+        ).isoformat()
+        run.save(update_fields=["result_data"])
+    current_claim = claim_task(str(run.pk), key, "probe")
+
+    with pytest.raises(StaleTaskClaim):
+        mark_task_retrying(
+            str(run.pk),
+            key,
+            TransientTaskError("stale retry"),
+            lease_generation=stale_claim.lease_generation,
+        )
+    with pytest.raises(StaleTaskClaim):
+        fail_run(
+            str(run.pk),
+            key,
+            "probe",
+            RuntimeError("stale failure"),
+            lease_generation=stale_claim.lease_generation,
+        )
+
+    run.refresh_from_db()
+    assert run.status == AgentRun.Status.RUNNING
+    assert run.result_data["task_ledger"][key]["status"] == "running"
+    assert (
+        run.result_data["task_ledger"][key]["lease_generation"]
+        == current_claim.lease_generation
+    )
 
 
 @pytest.mark.parametrize(
