@@ -51,6 +51,57 @@ class WebSearchProviderError(RuntimeError):
         )
 
 
+class BceWebsiteProvider:
+    provider_name = "bce-open-data"
+
+    def __init__(self, companies: list[CandidateCompany]) -> None:
+        self._companies = tuple(
+            company
+            for company in companies
+            if company.website is not None and company.domain
+        )
+
+    def search(
+        self,
+        queries: list[SearchQuery],
+        *,
+        limit: int,
+        cursor: str | None = None,
+    ) -> ProviderPage[SearchResult]:
+        if limit < 1:
+            raise ValueError("limit must be positive.")
+        if cursor is not None:
+            raise WebSearchProviderError(
+                "The BCE website provider does not support pagination."
+            )
+        if not queries:
+            raise ValueError("At least one search query is required.")
+
+        query_regions = {query.region for query in queries}
+        eligible_companies = [
+            company for company in self._companies if company.region in query_regions
+        ]
+        results = [
+            SearchResult(
+                title="BCE-declared website",
+                url=company.website,
+                provenance=company.provenance.model_copy(
+                    update={
+                        "source_key": self.provider_name,
+                        "url": company.website,
+                        "title": "",
+                        "excerpt": "",
+                    }
+                ),
+            )
+            for company in eligible_companies[:limit]
+        ]
+        return ProviderPage[SearchResult](
+            items=results,
+            total_estimate=len(eligible_companies),
+        )
+
+
 class SimulatedCompanySource:
     provider_name = "simulated"
 

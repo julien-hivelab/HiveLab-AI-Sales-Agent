@@ -142,3 +142,43 @@ leur sémantique doit être documentée séparément avant implémentation. Une 
 confirmation distincte de l'acceptation de la licence et respecte le plafond de
 24 mois de HIVELAB-WEB-ACCESS-POLICY-001. Aucune durée contractuelle maximale de
 conservation n'est déduite de ce plafond interne.
+
+## Pilote BCE vers les pages originales
+
+`run_bce_pilot` relie au pipeline de découverte une sélection explicite de
+personnes morales actives et leurs contacts WEB BCE. Il accepte de 1 à 10
+numéros BCE; chaque entreprise doit avoir une URL WEB unique et une région
+Wallonie/Bruxelles déterminée par une table régionale documentée. Les domaines
+et leurs conditions restent soumis au préflight; l'URL déclarée par la BCE ne
+prouve ni la propriété du domaine ni les droits d'accès.
+
+Copier d'abord l'archive dans le conteneur API, puis examiner le parcours
+simulé et le préflight affiché:
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml cp .\KboOpenData_full.zip api:/tmp/KboOpenData_full.zip
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec api python manage.py run_bce_pilot --archive /tmp/KboOpenData_full.zip --enterprise-number 0400522797 --dry-run
+```
+
+Le dry-run simule les pages originales, exécute le pipeline de bout en bout et
+annule toutes les écritures à la fin. Il n'effectue aucun appel HTTP réel. Il
+nécessite tout de même les garde-fous et la configuration de réutilisation BCE
+pour importer temporairement les seules entreprises sélectionnées dans sa
+transaction.
+
+Ne lancer l'exécution réelle qu'après avoir examiné les domaines, confirmé les
+conditions externes de chaque site et vérifié que tous les contrôles du préflight
+sont satisfaits:
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec api python manage.py run_bce_pilot --archive /tmp/KboOpenData_full.zip --enterprise-number 0400522797 --execute --authorize-http
+```
+
+`--execute` sans `--authorize-http` est refusé. Un préflight bloqué annule
+l'import sélectionné et arrête le traitement avant tout accès aux sites. Le
+pilote utilise BCE comme fournisseur local d'URL, pas Brave; il désactive la
+pagination et le crawl récursif, et plafonne les tentatives de recherche à 6,
+les entreprises à 10, les pages métier à 30, les requêtes HTTP totales à 30 et
+les candidats à 15. Il ne lance ni email, ni outreach, ni LLM. Pour les sièges
+wallons, fournir en plus un `--region-map` issu d'une correspondance officielle
+documentée.

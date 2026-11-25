@@ -29,12 +29,18 @@ from apps.discovery.retention import (
 from apps.discovery.retention_purge import run_retention_purge
 
 
-def s2p06_website_pilot_preflight() -> dict[str, object]:
+def s2p06_website_pilot_preflight(
+    *,
+    enterprise_numbers: list[str] | None = None,
+) -> dict[str, object]:
     checks = []
 
     def add(name: str, ok: bool, detail: str) -> None:
         checks.append({"name": name, "ok": ok, "detail": detail})
 
+    company_filters = {}
+    if enterprise_numbers is not None:
+        company_filters["enterprise_number__in"] = enterprise_numbers
     company_candidates = list(
         Company.objects.filter(
             enterprise_number__isnull=False,
@@ -48,6 +54,7 @@ def s2p06_website_pilot_preflight() -> dict[str, object]:
                 "wallonia",
                 "brussels",
             ),
+            **company_filters,
         )
         .exclude(domain="")
         .distinct()
@@ -72,14 +79,25 @@ def s2p06_website_pilot_preflight() -> dict[str, object]:
         company for company in company_candidates if company.pk in matching_company_ids
     ]
     selected = companies[:10]
+    required_company_count = (
+        len(enterprise_numbers) if enterprise_numbers is not None else len(selected)
+    )
+    company_selection_matches = enterprise_numbers is None or len(selected) == len(
+        enterprise_numbers
+    )
     add(
         "Official BCE companies",
-        bool(selected) and len(companies) <= 10,
+        bool(selected) and len(companies) <= 10 and company_selection_matches,
         (
-            f"{len(selected)} active regional company(ies) with unexpired "
-            "official BCE provenance; maximum=10"
-            if selected
-            else "no eligible official BCE companies are imported"
+            f"{len(selected)} of {required_company_count} requested active regional "
+            "company(ies) with unexpired official BCE provenance; maximum=10"
+            if selected and company_selection_matches
+            else (
+                f"only {len(selected)} of {required_company_count} requested "
+                "companies have eligible official BCE provenance"
+                if selected
+                else "no eligible official BCE companies are imported"
+            )
         ),
     )
     try:
@@ -236,13 +254,22 @@ def s2p06_website_pilot_preflight() -> dict[str, object]:
             0, min(settings.DISCOVERY_PILOT_MAX_CANDIDATES, 15) - used["candidates"]
         ),
     }
+    required_company_count = max(1, required_company_count)
+    required_http_requests = required_company_count * 2
     add(
         "Persistent pilot quota",
-        all(value > 0 for value in remaining.values()),
+        (
+            remaining["companies"] >= required_company_count
+            and remaining["pages"] >= required_company_count
+            and remaining["http_requests"] >= required_http_requests
+            and remaining["candidates"] > 0
+        ),
         (
             f"remaining companies={remaining['companies']}; "
             f"pages={remaining['pages']}; HTTP requests={remaining['http_requests']}; "
-            f"candidates={remaining['candidates']}"
+            f"candidates={remaining['candidates']}; "
+            f"required companies/pages={required_company_count}; "
+            f"baseline HTTP requests={required_http_requests}"
         ),
     )
     required_queues = {"discovery", "research"}

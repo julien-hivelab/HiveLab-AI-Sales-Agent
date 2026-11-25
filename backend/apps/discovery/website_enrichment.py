@@ -593,9 +593,14 @@ class DiscoveredPageEnrichment:
         domain = _domain_key(normalized_url)
 
         if simulation:
-            if not domain.endswith(".example.test"):
+            simulated_domains = {
+                _normalize_domain(value)
+                for value in getattr(client, "simulation_domains", ())
+            }
+            if not domain.endswith(".example.test") and domain not in simulated_domains:
                 raise WebsiteFetchError(
-                    "Simulated page inspection is limited to .example.test domains."
+                    "Simulated page inspection is limited to explicitly declared "
+                    "simulation domains."
                 )
             if client is None:
                 client = SimulatedDiscoveredWebsiteClient()

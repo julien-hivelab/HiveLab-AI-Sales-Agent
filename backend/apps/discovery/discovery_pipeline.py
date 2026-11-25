@@ -205,6 +205,7 @@ class CompanyMatching:
             if enterprise_number
             else None
         )
+        matched_by_domain = _bce_declared_company_for_domain(domain)
         if (
             not region
             and matched_by_bce
@@ -215,6 +216,12 @@ class CompanyMatching:
             }
         ):
             region = matched_by_bce.region.casefold()
+        if (
+            not region
+            and matched_by_domain
+            and matched_by_domain.region.casefold() in {"wallonia", "brussels"}
+        ):
+            region = matched_by_domain.region.casefold()
         if region not in {"wallonia", "brussels"}:
             reason = (
                 "The page identifies a location outside the pilot area."
