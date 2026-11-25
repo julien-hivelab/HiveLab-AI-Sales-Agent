@@ -359,11 +359,19 @@ class DiscoveryPipelineTests(TransactionTestCase):
         results = []
         pages = {}
         for index in range(18):
-            url = f"https://retailer-{index}.example.test/news/opening"
+            company_index = index // 3
+            page_index = index % 3
+            url = (
+                f"https://retailer-{company_index}.example.test/"
+                f"news/opening-{page_index}"
+            )
             results.append(_result(url, "retail", index + 20))
             pages[url] = _html(
-                f"Retail Buyer {index}",
-                "<p>We are opening a new store next month in Wallonia.</p>",
+                f"Retail Buyer {company_index}",
+                (
+                    "<p>We are opening a new store "
+                    f"number {index} next month in Wallonia.</p>"
+                ),
             )
         provider = FixtureSearchProvider({query.query: results})
         website_client = FixtureWebsiteClient(pages)

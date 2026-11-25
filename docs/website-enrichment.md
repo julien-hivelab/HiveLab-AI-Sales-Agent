@@ -1,12 +1,19 @@
 # Company website enrichment
 
-Website enrichment is opt-in. `WEBSITE_ENRICHMENT_ENABLED` defaults to
-`false`, and `WEBSITE_ENRICHMENT_ALLOWED_DOMAINS` defaults to empty. The
-service will not request a site unless it is explicitly enabled and its
-normalized domain is allow-listed. Review site terms and applicable
-permissions before adding a domain; allow-listing and robots rules do not
-establish legal authorization. Tests inject a fake connection factory and
-never contact real websites.
+See [HIVELAB-WEB-ACCESS-POLICY-001](./HIVELAB-WEB-ACCESS-POLICY-001.md) for the
+approved S2-P06 access and retention rules. A BCE-declared website is a candidate
+domain, not proof of ownership or authorization. Real access remains disabled
+unless the domain, terms, retention policy, and pilot authorization pass preflight.
+
+Website enrichment is opt-in. `WEBSITE_ENRICHMENT_ENABLED` and
+`DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED` default to `false`; the explicit domain
+allowlist defaults to empty. Discovery may admit a BCE-declared domain only when
+`WEBSITE_AUTO_DOMAIN_ADMISSION_POLICY_REFERENCE` matches the approved policy and
+one unambiguous active BCE-provenanced company record supplies that domain.
+Each domain still needs an external terms approval reference; a BCE entry or
+internal policy does not grant external reuse rights. The recursive company
+crawler requires explicit allowlisting and is disabled for S2-P06. Tests inject a
+fake connection factory and never contact real websites.
 
 ## Fetching and limits
 
@@ -29,7 +36,11 @@ robots file blocks access. This is a technical crawl policy only: it does not
 grant legal authorization or replace review of site terms and reuse rights.
 Authentication, CAPTCHA, and access restrictions are not bypassed.
 
-The default per-domain page cap is five. The service follows only same-site
+The general default per-domain page cap is five. The S2-P06 pilot limit is three
+business pages per company and thirty HTTP requests in total, including
+robots.txt, failed attempts, redirects, and fallback connection attempts to
+validated public DNS addresses. Quota reservations are atomic and shared across
+AgentRuns, so retries do not reset them. The service follows only same-site
 links and skips contact, team, staff, privacy, and legal paths. Query strings
 are removed before fetch and provenance storage.
 
@@ -44,9 +55,15 @@ and `unverified` status.
 
 The service stores one `SourceRecord` per company and page, using a stable
 external ID for idempotent updates. The record includes the URL, retrieval
-time, SHA-256 content hash, title, page type, excerpt, and unverified facts.
-It also records `crawl_authorization: explicit_domain_allowlist` to identify
-pages fetched only after explicit domain allow-listing.
+time, SHA-256 content hash, title, excerpt, unverified facts, the
+`crawl_authorization` decision, and the external terms approval reference.
+Technical page-type and redirect metadata is removed after thirty days; the
+source authorization reference remains with the evidence.
+
+Raw HTML is held in memory only and is not persisted. Source facts and provenance
+are retained for at most twelve months; qualification candidates and commercial
+hypotheses for at most six months; technical logs without personal data for at most
+thirty days. A stricter source rule takes precedence.
 Page bodies and obvious direct contact data such as email addresses and phone
 numbers are not stored. Person-like name patterns are conservatively excluded
 from fact excerpts. No company or signal is created or modified.

@@ -26,10 +26,6 @@ CANDIDATE_RETENTION_CATEGORIES = (
 )
 WEBSITE_RETENTION_CATEGORIES = (
     "source_records",
-    "result_urls",
-    "result_titles",
-    "result_excerpts",
-    "fingerprints",
     "page_content",
     "facts",
     "signals",
@@ -37,12 +33,23 @@ WEBSITE_RETENTION_CATEGORIES = (
     "technical_metadata",
     "audit_metadata",
 )
+WEBSITE_SOURCE_RECORD_CATEGORIES = (
+    "source_records",
+    "facts",
+    "signal_evidence",
+)
+WEBSITE_CANDIDATE_RETENTION_CATEGORIES = ("signals",)
 BCE_RETENTION_CATEGORIES = (
     "source_records",
     "fingerprints",
     "company_data",
     "technical_metadata",
     "audit_metadata",
+)
+BCE_SOURCE_RECORD_CATEGORIES = (
+    "source_records",
+    "fingerprints",
+    "company_data",
 )
 RETENTION_FIELDS = {
     "search_results": "search_results_retention_days",
@@ -63,6 +70,10 @@ SOURCE_RECORD_CATEGORIES = {
     "website": WEBSITE_RETENTION_CATEGORIES,
     "bce-csv": BCE_RETENTION_CATEGORIES,
 }
+SOURCE_RECORD_EXPIRY_CATEGORIES = {
+    "website": WEBSITE_SOURCE_RECORD_CATEGORIES,
+    "bce-csv": BCE_SOURCE_RECORD_CATEGORIES,
+}
 
 
 class SourceRetentionError(PermissionError):
@@ -76,6 +87,16 @@ def require_brave_storage_approval() -> None:
     ):
         raise SourceRetentionError(
             "Brave Search result storage has no explicit contractual approval."
+        )
+
+
+def require_bce_open_data_reuse_approval() -> None:
+    if (
+        not settings.BCE_OPEN_DATA_REUSE_APPROVED
+        or not settings.BCE_OPEN_DATA_REUSE_APPROVAL_REFERENCE
+    ):
+        raise SourceRetentionError(
+            "BCE Open Data reuse has no explicit license-acceptance reference."
         )
 
 

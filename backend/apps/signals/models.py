@@ -42,6 +42,7 @@ class CompanySignal(models.Model):
     )
     observed_at = models.DateTimeField()
     published_at = models.DateTimeField(null=True, blank=True)
+    retention_expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def clean(self) -> None:

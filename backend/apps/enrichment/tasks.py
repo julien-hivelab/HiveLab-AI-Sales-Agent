@@ -28,6 +28,7 @@ from apps.campaigns.models import Campaign
 from apps.companies.models import Company
 from apps.discovery.discovery_pipeline import DiscoveryPipelineService
 from apps.discovery.pilot_limits import (
+    reserve_enrichment_http_request,
     reserve_enrichment_page,
 )
 from apps.discovery.providers import SimulatedWebSearchProvider
@@ -166,6 +167,9 @@ def enrich_company_task(
             client=client,
             simulation=simulation,
             page_budget_callback=lambda: reserve_enrichment_page(run),
+            request_budget_callback=(
+                None if simulation else lambda: reserve_enrichment_http_request(run)
+            ),
         )
         warnings = []
         for error in report.errors:

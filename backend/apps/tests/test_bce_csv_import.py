@@ -1,8 +1,10 @@
 import csv
 import importlib
+import json
 import tracemalloc
 from datetime import date
 from io import StringIO
+from zipfile import ZipFile
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -12,7 +14,13 @@ from django.utils import timezone
 from apps.audit.models import AgentRun
 from apps.campaigns.models import Campaign
 from apps.companies.models import Company
-from apps.discovery.bce_csv import BceCsvCompanySource, BceCsvFormatError
+from apps.discovery.bce_csv import (
+    BCE_OPEN_DATA_FORMAT,
+    BCE_OPEN_DATA_URL,
+    BceCsvCompanySource,
+    BceCsvFormatError,
+    BceOpenDataCompanySource,
+)
 from apps.discovery.bce_csv_import import BceCsvImportService
 from apps.discovery.models import (
     DataSource,
@@ -20,6 +28,7 @@ from apps.discovery.models import (
     SourceRecord,
     SourceRetentionPolicy,
 )
+from apps.discovery.retention import SourceRetentionError
 from apps.discovery.schemas import CandidateQuery, DiscoveryRegion
 from apps.discovery.services import DiscoveryService
 
@@ -27,7 +36,9 @@ pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture(autouse=True)
-def approved_bce_retention_policy():
+def approved_bce_retention_policy(settings):
+    settings.BCE_OPEN_DATA_REUSE_APPROVED = True
+    settings.BCE_OPEN_DATA_REUSE_APPROVAL_REFERENCE = "test-only"
     approver = get_user_model().objects.create_user(username="bce-policy-approver")
     SourceRetentionPolicy.objects.create(
         source_key="bce-csv",
@@ -99,6 +110,135 @@ def csv_row(
         "establishment_region": establishment_region,
         "establishment_nace_codes": establishment_nace_codes,
     }
+
+
+def write_official_archive(path, enterprise_number, person_number=None):
+    person_number = person_number or valid_bce(87654321)
+    tables = {
+        "meta.csv": (
+            "Variable,Value\n"
+            "SnapshotDate,24-11-2026\n"
+            "ExtractTimestamp,25-11-2026 11:52:53\n"
+            "ExtractType,full\n"
+            "ExtractNumber,555\n"
+            "Version,1.0.0\n"
+        ),
+        "enterprise.csv": (
+            "EnterpriseNumber,Status,JuridicalSituation,TypeOfEnterprise,"
+            "JuridicalForm,JuridicalFormCAC,StartDate\n"
+            f"{enterprise_number},AC,000,2,014,014,2000-01-01\n"
+            f"{person_number},AC,000,1,,,2000-01-01\n"
+        ),
+        "denomination.csv": (
+            "EntityNumber,Language,TypeOfDenomination,Denomination\n"
+            f"{enterprise_number},1,001,Synthetic Enterprise\n"
+            f"{person_number},1,001,Private Person Synthetic\n"
+        ),
+        "address.csv": (
+            "EntityNumber,TypeOfAddress,CountryNL,CountryFR,Zipcode,"
+            "MunicipalityNL,MunicipalityFR,StreetNL,StreetFR,HouseNumber,"
+            "Box,ExtraAddressInfo,DateStrikingOff\n"
+            f"{enterprise_number},REGO,,,1000,Brussel,Bruxelles,Rue Test,"
+            "Rue Test,1,,,\n"
+            f"{person_number},REGO,,,1000,Brussel,Bruxelles,Rue Person,"
+            "Rue Person,2,,,\n"
+        ),
+        "activity.csv": (
+            "EntityNumber,ActivityGroup,NaceVersion,NaceCode,Classification\n"
+            f"{enterprise_number},001,2025,46411,MAIN\n"
+            f"{enterprise_number},001,2003,51900,MAIN\n"
+        ),
+        "contact.csv": (
+            "EntityNumber,EntityContact,ContactType,Value\n"
+            f"{enterprise_number},ENT,WEB,www.synthetic-enterprise.test\n"
+            f"{enterprise_number},ENT,EMAIL,private@example.test\n"
+            f"{enterprise_number},ENT,TEL,+32123456789\n"
+            f"{person_number},ENT,WEB,www.must-not-be-read.test\n"
+        ),
+    }
+    with ZipFile(path, "w") as archive:
+        for filename, contents in tables.items():
+            archive.writestr(filename, contents.encode("utf-8"))
+    return person_number
+
+
+def test_official_open_data_maps_only_selected_legal_entities(tmp_path):
+    number = valid_bce(12345678)
+    archive_path = tmp_path / "official-open-data.zip"
+    person_number = write_official_archive(archive_path, number)
+
+    source = BceOpenDataCompanySource(
+        archive_path,
+        enterprise_numbers=[number, person_number],
+        postal_code_regions={"1000": DiscoveryRegion.BRUSSELS},
+    )
+    entries = list(source.iter_entries())
+
+    assert entries[0].disposition == "candidate"
+    candidate = entries[0].candidate
+    assert candidate is not None
+    assert candidate.enterprise_number == number
+    assert candidate.name == "Synthetic Enterprise"
+    assert candidate.active is True
+    assert candidate.region == DiscoveryRegion.BRUSSELS
+    assert candidate.nace_codes == ["46411"]
+    assert str(candidate.website).rstrip("/") == "https://www.synthetic-enterprise.test"
+    assert candidate.domain == "synthetic-enterprise.test"
+    assert str(candidate.provenance.url) == BCE_OPEN_DATA_URL
+    assert entries[1].disposition == "person_excluded"
+    serialized = candidate.model_dump_json()
+    assert "private@example.test" not in serialized
+    assert "+32123456789" not in serialized
+    assert "Private Person Synthetic" not in serialized
+
+
+def test_official_open_data_import_persists_company_domain_and_provenance(tmp_path):
+    number = valid_bce(12345678)
+    archive_path = tmp_path / "official-open-data.zip"
+    write_official_archive(archive_path, number)
+
+    run, report = BceCsvImportService().run(
+        archive_path,
+        source_format=BCE_OPEN_DATA_FORMAT,
+        enterprise_numbers=[number],
+        postal_code_regions={"1000": DiscoveryRegion.BRUSSELS},
+        batch_size=1,
+        limit=1,
+    )
+
+    company = Company.objects.get(enterprise_number=number)
+    record = SourceRecord.objects.get(company=company, source__source_type="bce_csv")
+    assert report["created"] == 1
+    assert run.input_data["format"] == BCE_OPEN_DATA_FORMAT
+    assert company.domain == "synthetic-enterprise.test"
+    assert company.website.rstrip("/") == "https://www.synthetic-enterprise.test"
+    assert record.url == BCE_OPEN_DATA_URL
+    assert record.metadata["format"] == BCE_OPEN_DATA_FORMAT
+    assert "private@example.test" not in json.dumps(record.metadata)
+
+
+def test_official_open_data_persistence_requires_license_acceptance_reference(
+    tmp_path,
+    settings,
+):
+    number = valid_bce(12345678)
+    archive_path = tmp_path / "official-open-data.zip"
+    write_official_archive(archive_path, number)
+    settings.BCE_OPEN_DATA_REUSE_APPROVED = False
+    settings.BCE_OPEN_DATA_REUSE_APPROVAL_REFERENCE = ""
+
+    with pytest.raises(SourceRetentionError, match="license-acceptance reference"):
+        BceCsvImportService().run(
+            archive_path,
+            source_format=BCE_OPEN_DATA_FORMAT,
+            enterprise_numbers=[number],
+            postal_code_regions={"1000": DiscoveryRegion.BRUSSELS},
+            batch_size=1,
+            limit=1,
+        )
+
+    assert not AgentRun.objects.filter(workflow_type="bce_csv_import").exists()
+    assert not Company.objects.filter(enterprise_number=number).exists()
 
 
 def write_csv(path, rows, *, encoding="utf-8-sig"):

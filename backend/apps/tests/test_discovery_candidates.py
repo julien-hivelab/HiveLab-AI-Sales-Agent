@@ -33,6 +33,7 @@ from apps.discovery.pilot_limits import (
     BudgetedBraveSearchProvider,
     PilotLimitReached,
     reserve_brave_request,
+    reserve_enrichment_http_request,
     reserve_enrichment_page,
 )
 from apps.discovery.pilot_queries import BRAVE_PILOT_QUERY_PLAN
@@ -473,11 +474,53 @@ def test_brave_request_and_enrichment_page_caps_are_recorded_before_work():
     )
 
     with override_settings(DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES=1):
-        reserve_enrichment_page(run)
+        reserve_enrichment_page(run, global_pilot=True)
         with pytest.raises(PilotLimitReached, match="Enrichment page limit"):
-            reserve_enrichment_page(run)
+            reserve_enrichment_page(run, global_pilot=True)
     usage.refresh_from_db()
     assert usage.enrichment_pages_attempted == 1
+
+
+def test_enrichment_http_request_cap_is_enforced_for_retries():
+    run = _run()
+    retry_run = _run()
+    with override_settings(DISCOVERY_PILOT_MAX_HTTP_REQUESTS=2):
+        reserve_enrichment_http_request(run, global_pilot=True)
+        reserve_enrichment_http_request(run, global_pilot=True)
+        with pytest.raises(PilotLimitReached, match="HTTP request limit"):
+            reserve_enrichment_http_request(retry_run, global_pilot=True)
+
+    usage = DiscoveryPilotUsage.objects.get(agent_run=run)
+    assert usage.enrichment_http_requests_attempted == 2
+    retry_usage = DiscoveryPilotUsage.objects.filter(agent_run=retry_run).first()
+    assert retry_usage is None
+
+
+def test_enrichment_page_and_company_caps_survive_new_agent_runs():
+    first_run = _run()
+    retry_run = _run()
+    with override_settings(
+        DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES=2,
+        DISCOVERY_PILOT_MAX_PAGES_PER_COMPANY=1,
+        DISCOVERY_PILOT_MAX_COMPANIES=1,
+    ):
+        reserve_enrichment_page(
+            first_run,
+            company_key="bce:0123456789",
+            global_pilot=True,
+        )
+        with pytest.raises(PilotLimitReached, match="page limit reached for company"):
+            reserve_enrichment_page(
+                retry_run,
+                company_key="bce:0123456789",
+                global_pilot=True,
+            )
+        with pytest.raises(PilotLimitReached, match="company limit reached"):
+            reserve_enrichment_page(
+                retry_run,
+                company_key="bce:0987654321",
+                global_pilot=True,
+            )
 
 
 def test_brave_request_cap_is_atomic_under_concurrency():

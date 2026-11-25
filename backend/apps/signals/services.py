@@ -17,6 +17,7 @@ from apps.discovery.models import SourceRecord
 from apps.discovery.retention import (
     SIMULATED_SOURCE_KEYS,
     get_approved_policy,
+    retention_expiry,
     source_key_for_record,
 )
 from apps.signals.models import CompanySignal
@@ -242,10 +243,14 @@ def _is_authorized_company_page(
         return False
     if metadata.get("verification_status") != "unverified":
         return False
-    expected_authorization = "simulation" if simulation else "explicit_domain_allowlist"
-    if metadata.get("crawl_authorization") != expected_authorization:
-        return False
-    if not metadata.get("page_type"):
+    authorization = metadata.get("crawl_authorization")
+    if simulation:
+        if authorization != "simulation":
+            return False
+    elif authorization not in {
+        "explicit_domain_allowlist",
+        "approved_policy",
+    } or not metadata.get("site_terms_approval_reference"):
         return False
     if (
         not SHA256_RE.fullmatch(record.content_hash)
@@ -320,6 +325,22 @@ def _upsert_signal(
     verification_status = CompanySignal.VerificationStatus.UNVERIFIED
     if not simulation and rule.classification != "mention":
         verification_status = CompanySignal.VerificationStatus.VERIFIED
+    retention_expires_at = None
+    if not simulation:
+        policy = get_approved_policy(
+            source_key_for_record(record.source.source_type),
+            ("signals",),
+        )
+        retention_expires_at = retention_expiry(
+            policy,
+            ("signals",),
+            start=record.retrieved_at,
+        )
+        if (
+            record.retention_expires_at is not None
+            and record.retention_expires_at < retention_expires_at
+        ):
+            retention_expires_at = record.retention_expires_at
     defaults = {
         "description": (
             f"Observed {rule.category} on an authorized company page using "
@@ -331,6 +352,7 @@ def _upsert_signal(
         "verification_status": verification_status,
         "observed_at": record.retrieved_at,
         "published_at": published_at,
+        "retention_expires_at": retention_expires_at,
     }
 
     with transaction.atomic():

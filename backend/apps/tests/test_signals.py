@@ -1,6 +1,6 @@
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -84,6 +84,7 @@ def create_website_record(
     metadata = {
         "page_type": "homepage",
         "crawl_authorization": "explicit_domain_allowlist",
+        "site_terms_approval_reference": "test-only",
         "verification_status": "unverified",
         "content_sha256": content_hash,
         "facts": facts,
@@ -131,6 +132,29 @@ def test_odoo_mention_is_not_usage_but_explicit_usage_is_verified():
     assert usage_signal.published_at.date().isoformat() == "2026-10-12"
     assert usage_signal.observed_at == usage.retrieved_at
     assert usage_signal.rule_id == "odoo-usage-explicit"
+
+
+def test_signal_retention_starts_at_detection_but_does_not_outlive_evidence():
+    campaigns = seed_campaigns()
+    company = create_company()
+    record = create_website_record(
+        company,
+        "We use Odoo to manage our production.",
+    )
+    now = timezone.now()
+    record.retrieved_at = now - timedelta(days=25)
+    record.retention_expires_at = now + timedelta(days=365)
+    record.save(update_fields=["retrieved_at", "retention_expires_at"])
+
+    SignalDetectionService().process(
+        company=company,
+        campaign=campaigns[Campaign.Segment.ODOO],
+        source_records=[record],
+    )
+
+    signal = CompanySignal.objects.get(signal_type="odoo_usage")
+    assert signal.retention_expires_at == record.retrieved_at + timedelta(days=30)
+    assert signal.retention_expires_at <= record.retention_expires_at
 
 
 def test_explicit_hiring_and_integrator_search_are_distinct_signals():

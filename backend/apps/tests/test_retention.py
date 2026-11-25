@@ -26,8 +26,11 @@ from apps.discovery.models import (
 from apps.discovery.pilot_preflight import brave_pilot_preflight
 from apps.discovery.retention import (
     CANDIDATE_RETENTION_CATEGORIES,
+    WEBSITE_CANDIDATE_RETENTION_CATEGORIES,
+    WEBSITE_SOURCE_RECORD_CATEGORIES,
     SourceRetentionError,
     get_approved_policy,
+    retention_expiry,
 )
 from apps.discovery.retention_purge import RetentionPurgeBlocked, run_retention_purge
 from apps.signals.models import CompanySignal
@@ -111,6 +114,125 @@ def _website_policy():
 def test_missing_or_incomplete_policy_fails_closed():
     with pytest.raises(SourceRetentionError, match="No approved retention policy"):
         get_approved_policy("brave", CANDIDATE_RETENTION_CATEGORIES)
+
+
+def test_s2p06_retention_windows_are_independent_and_purged_separately():
+    policy = _approved_policy(
+        "website",
+        {
+            "source_records_retention_days": 365,
+            "page_content_retention_days": 1,
+            "facts_retention_days": 365,
+            "signals_retention_days": 183,
+            "signal_evidence_retention_days": 365,
+            "technical_metadata_retention_days": 30,
+            "audit_metadata_retention_days": 30,
+        },
+    )
+    now = timezone.now()
+    assert retention_expiry(
+        policy,
+        WEBSITE_SOURCE_RECORD_CATEGORIES,
+        start=now,
+    ) == now + timedelta(days=365)
+    assert retention_expiry(
+        policy,
+        WEBSITE_CANDIDATE_RETENTION_CATEGORIES,
+        start=now,
+    ) == now + timedelta(days=183)
+
+    company = Company.objects.create(name="Synthetic Retention Co")
+    source = DataSource.objects.create(
+        name="Website retention test",
+        source_type="website",
+    )
+    record = SourceRecord.objects.create(
+        company=company,
+        source=source,
+        url="https://retention.example.test/news",
+        title="Synthetic source",
+        content_hash="d" * 64,
+        retrieved_at=now - timedelta(days=31),
+        retention_expires_at=now + timedelta(days=334),
+        metadata={
+            "page_type": "news",
+            "crawl_authorization": "test",
+            "redirect_count": 1,
+            "facts": [{"fact_type": "store_opening", "excerpt": "Synthetic fact"}],
+            "excerpt": "Synthetic proof",
+        },
+    )
+    call_command("seed_campaigns", verbosity=0)
+    campaign = Campaign.objects.get(segment="odoo")
+    signal = CompanySignal.objects.create(
+        company=company,
+        campaign=campaign,
+        source_record=record,
+        signal_type="test",
+        description="Synthetic hypothesis",
+        evidence_excerpt="Synthetic proof",
+        evidence_hash="e" * 64,
+        rule_id="test-rule",
+        confidence=0.5,
+        verification_status=CompanySignal.VerificationStatus.UNVERIFIED,
+        observed_at=now - timedelta(days=184),
+        retention_expires_at=now - timedelta(seconds=1),
+    )
+    run = AgentRun.objects.create(
+        workflow_type="discovery_orchestration",
+        status=AgentRun.Status.COMPLETED,
+        finished_at=now - timedelta(days=31),
+        input_data={"technical": "synthetic"},
+        result_data={"technical": "synthetic"},
+        error_message="synthetic error",
+    )
+
+    preview = run_retention_purge(dry_run=True)
+    assert preview.counts["signals"] == 1
+    assert preview.counts["source_records"] == 0
+    assert preview.counts["technical_metadata_records"] == 1
+    assert preview.counts["technical_logs"] == 1
+
+    completed = run_retention_purge(dry_run=False)
+    assert completed.status == RetentionPurgeRun.Status.SUCCEEDED
+    assert not CompanySignal.objects.filter(pk=signal.pk).exists()
+    record.refresh_from_db()
+    assert "facts" in record.metadata
+    assert "excerpt" in record.metadata
+    assert "page_type" not in record.metadata
+    assert "redirect_count" not in record.metadata
+    assert record.metadata["crawl_authorization"] == "test"
+    run.refresh_from_db()
+    assert run.input_data == {}
+    assert run.result_data == {}
+    assert run.error_message == ""
+
+
+def test_s2p06_policy_command_records_approved_periods_with_staff_audit():
+    approver = get_user_model().objects.create_user(
+        username="s2p06-staff-approver",
+        is_staff=True,
+    )
+
+    call_command(
+        "apply_s2p06_retention_policy",
+        approver_username=approver.username,
+    )
+
+    website = SourceRetentionPolicy.objects.get(source_key="website")
+    bce = SourceRetentionPolicy.objects.get(source_key="bce-csv")
+    assert website.approved is True
+    assert website.approval_reference == "HIVELAB-WEB-ACCESS-POLICY-001"
+    assert website.approved_by == approver
+    assert website.source_records_retention_days == 365
+    assert website.page_content_retention_days == 1
+    assert website.facts_retention_days == 365
+    assert website.signals_retention_days == 183
+    assert website.signal_evidence_retention_days == 365
+    assert website.technical_metadata_retention_days == 30
+    assert bce.company_data_retention_days == 730
+    assert bce.source_records_retention_days == 730
+    assert bce.technical_metadata_retention_days == 30
 
     _approved_policy(
         "brave",

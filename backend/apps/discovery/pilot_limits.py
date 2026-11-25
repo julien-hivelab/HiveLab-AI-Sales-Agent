@@ -11,6 +11,8 @@ from apps.discovery.models import (
     BravePilotBudget,
     BraveRequestAttempt,
     DiscoveryPilotUsage,
+    WebsitePilotBudget,
+    WebsitePilotCompanyUsage,
 )
 from apps.discovery.providers import WebSearchProviderError
 from apps.discovery.schemas import ProviderPage, SearchQuery, SearchResult
@@ -24,6 +26,12 @@ def lock_brave_pilot_budget() -> BravePilotBudget:
     key = BravePilotBudget.Key.INITIAL_CALIBRATION
     BravePilotBudget.objects.get_or_create(key=key)
     return BravePilotBudget.objects.select_for_update().get(key=key)
+
+
+def lock_website_pilot_budget() -> WebsitePilotBudget:
+    key = WebsitePilotBudget.Key.S2_P06
+    WebsitePilotBudget.objects.get_or_create(key=key)
+    return WebsitePilotBudget.objects.select_for_update().get(key=key)
 
 
 class SearchProvider(Protocol):
@@ -120,8 +128,14 @@ def finish_brave_request(
     )
 
 
-def reserve_enrichment_page(agent_run: AgentRun) -> None:
+def reserve_enrichment_page(
+    agent_run: AgentRun,
+    *,
+    company_key: str = "test-company",
+    global_pilot: bool = False,
+) -> None:
     with transaction.atomic():
+        pilot_budget = lock_website_pilot_budget() if global_pilot else None
         DiscoveryPilotUsage.objects.get_or_create(agent_run=agent_run)
         usage = DiscoveryPilotUsage.objects.select_for_update().get(agent_run=agent_run)
         limit = settings.DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES
@@ -129,8 +143,82 @@ def reserve_enrichment_page(agent_run: AgentRun) -> None:
             raise PilotLimitReached(
                 f"Enrichment page limit reached ({limit}); further pages stopped."
             )
+        if pilot_budget is not None:
+            if not company_key.strip():
+                raise ValueError("A company key is required for website pilot quotas.")
+            company_usage = WebsitePilotCompanyUsage.objects.filter(
+                budget=pilot_budget,
+                company_key=company_key,
+            ).first()
+            if company_usage is None:
+                company_limit = min(settings.DISCOVERY_PILOT_MAX_COMPANIES, 10)
+                if pilot_budget.companies_attempted >= company_limit:
+                    raise PilotLimitReached(
+                        f"Website company limit reached ({company_limit}); "
+                        "further companies stopped."
+                    )
+                company_usage = WebsitePilotCompanyUsage.objects.create(
+                    budget=pilot_budget,
+                    company_key=company_key,
+                )
+                pilot_budget.companies_attempted += 1
+            else:
+                company_usage = (
+                    WebsitePilotCompanyUsage.objects.select_for_update().get(
+                        pk=company_usage.pk
+                    )
+                )
+            company_page_limit = min(
+                settings.DISCOVERY_PILOT_MAX_PAGES_PER_COMPANY,
+                3,
+            )
+            if company_usage.pages_attempted >= company_page_limit:
+                raise PilotLimitReached(
+                    f"Website page limit reached for company ({company_page_limit})."
+                )
+            pilot_page_limit = min(limit, 30)
+            if pilot_budget.pages_attempted >= pilot_page_limit:
+                raise PilotLimitReached(
+                    f"Website pilot page limit reached ({pilot_page_limit})."
+                )
+            company_usage.pages_attempted += 1
+            company_usage.save(update_fields=["pages_attempted", "updated_at"])
+            pilot_budget.pages_attempted += 1
+            pilot_budget.save(
+                update_fields=[
+                    "companies_attempted",
+                    "pages_attempted",
+                    "updated_at",
+                ]
+            )
         usage.enrichment_pages_attempted += 1
         usage.save(update_fields=["enrichment_pages_attempted", "updated_at"])
+
+
+def reserve_enrichment_http_request(
+    agent_run: AgentRun,
+    *,
+    global_pilot: bool = False,
+) -> None:
+    with transaction.atomic():
+        pilot_budget = lock_website_pilot_budget() if global_pilot else None
+        DiscoveryPilotUsage.objects.get_or_create(agent_run=agent_run)
+        usage = DiscoveryPilotUsage.objects.select_for_update().get(agent_run=agent_run)
+        limit = settings.DISCOVERY_PILOT_MAX_HTTP_REQUESTS
+        pilot_limit = min(limit, 30)
+        if usage.enrichment_http_requests_attempted >= limit or (
+            pilot_budget is not None
+            and pilot_budget.http_requests_attempted >= pilot_limit
+        ):
+            raise PilotLimitReached(
+                f"Enrichment HTTP request limit reached ({pilot_limit}); further "
+                "requests stopped."
+            )
+        if pilot_budget is not None:
+            pilot_budget.http_requests_attempted += 1
+            pilot_budget.save(update_fields=["http_requests_attempted", "updated_at"])
+        usage.enrichment_http_requests_attempted += 1
+        usage.save(update_fields=["enrichment_http_requests_attempted", "updated_at"])
 
 
 def reserve_search_request(agent_run: AgentRun, *, limit: int) -> None:

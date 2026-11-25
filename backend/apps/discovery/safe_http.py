@@ -100,6 +100,7 @@ class SafeWebsiteHttpClient:
         url: str,
         *,
         authorize_url: Callable[[str], bool] | None = None,
+        request_budget_callback: Callable[[], None] | None = None,
     ) -> HttpPageResponse:
         current_url = _normalize_https_url(url, upgrade_http=True)
         initial_parts = urlsplit(current_url)
@@ -123,6 +124,7 @@ class SafeWebsiteHttpClient:
                 addresses=addresses,
                 path=_request_target(parts),
                 url=current_url,
+                request_budget_callback=request_budget_callback,
             )
             if response.status_code not in REDIRECT_STATUSES:
                 return HttpPageResponse(
@@ -201,11 +203,15 @@ class SafeWebsiteHttpClient:
         addresses: list[str],
         path: str,
         url: str,
+        request_budget_callback: Callable[[], None] | None,
     ) -> HttpPageResponse:
         last_error: OSError | ssl.SSLError | http.client.HTTPException | None = None
         for address in addresses:
             connection = None
             try:
+                if request_budget_callback is not None:
+                    request_budget_callback()
+                self.requests_made += 1
                 connection = self._connection_factory(
                     host,
                     port,
@@ -213,7 +219,6 @@ class SafeWebsiteHttpClient:
                     self.connect_timeout,
                     self.read_timeout,
                 )
-                self.requests_made += 1
                 connection.request(
                     "GET",
                     path,
@@ -319,8 +324,14 @@ class SafeWebsiteHttpClient:
 
 
 class RobotsPolicy:
-    def __init__(self, client: SafeWebsiteHttpClient) -> None:
+    def __init__(
+        self,
+        client: SafeWebsiteHttpClient,
+        *,
+        request_budget_callback: Callable[[], None] | None = None,
+    ) -> None:
         self.client = client
+        self.request_budget_callback = request_budget_callback
         self._policies: dict[tuple[str, int], RobotFileParser | None] = {}
         self.requests_made = 0
 
@@ -343,7 +354,13 @@ class RobotsPolicy:
         robots_url = urlunsplit((parts.scheme, parts.netloc, "/robots.txt", "", ""))
         self.requests_made += 1
         try:
-            response = self.client.get(robots_url)
+            if self.request_budget_callback is None:
+                response = self.client.get(robots_url)
+            else:
+                response = self.client.get(
+                    robots_url,
+                    request_budget_callback=self.request_budget_callback,
+                )
         except WebsiteFetchError as exc:
             if exc.retryable:
                 raise

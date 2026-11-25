@@ -26,6 +26,8 @@ from apps.discovery.pilot_limits import (
     BudgetedSearchProvider,
     PilotLimitReached,
     lock_brave_pilot_budget,
+    lock_website_pilot_budget,
+    reserve_enrichment_http_request,
     reserve_enrichment_page,
 )
 from apps.discovery.pilot_queries import (
@@ -35,7 +37,9 @@ from apps.discovery.pilot_queries import (
     BRAVE_PILOT_PAGE_SIZE,
 )
 from apps.discovery.retention import (
+    WEBSITE_CANDIDATE_RETENTION_CATEGORIES,
     WEBSITE_RETENTION_CATEGORIES,
+    WEBSITE_SOURCE_RECORD_CATEGORIES,
     SourceRetentionError,
     get_approved_policy,
     retention_expiry,
@@ -48,6 +52,7 @@ from apps.discovery.website_enrichment import (
     DiscoveredPageEnrichment,
     DiscoveredPageInspection,
     SimulatedDiscoveredWebsiteClient,
+    _bce_declared_company_for_domain,
     _normalize_link,
     get_website_data_source,
 )
@@ -291,12 +296,21 @@ class CandidateReview:
             opportunity=opportunity,
         )
         source = get_website_data_source(simulation=simulation)
-        expiry = (
+        candidate_expiry = (
             None
             if retention_policy is None
             else retention_expiry(
                 retention_policy,
-                WEBSITE_RETENTION_CATEGORIES,
+                WEBSITE_CANDIDATE_RETENTION_CATEGORIES,
+                start=page.retrieved_at,
+            )
+        )
+        source_record_expiry = (
+            None
+            if retention_policy is None
+            else retention_expiry(
+                retention_policy,
+                WEBSITE_SOURCE_RECORD_CATEGORIES,
                 start=page.retrieved_at,
             )
         )
@@ -305,6 +319,7 @@ class CandidateReview:
             pilot_budget = (
                 lock_brave_pilot_budget() if search_provider == "brave" else None
             )
+            website_pilot_budget = None if simulation else lock_website_pilot_budget()
             DiscoveryPilotUsage.objects.get_or_create(agent_run=agent_run)
             usage = DiscoveryPilotUsage.objects.select_for_update().get(
                 agent_run=agent_run
@@ -326,9 +341,16 @@ class CandidateReview:
                 settings.DISCOVERY_PILOT_MAX_CANDIDATES,
                 15,
             )
-            if usage.candidates_retained >= candidate_limit or (
-                pilot_budget is not None
-                and pilot_budget.candidates_retained >= candidate_limit
+            if (
+                usage.candidates_retained >= candidate_limit
+                or (
+                    pilot_budget is not None
+                    and pilot_budget.candidates_retained >= candidate_limit
+                )
+                or (
+                    website_pilot_budget is not None
+                    and website_pilot_budget.candidates_retained >= candidate_limit
+                )
             ):
                 return "limit"
 
@@ -341,7 +363,7 @@ class CandidateReview:
                     "title": page.title,
                     "content_hash": page.content_hash,
                     "retrieved_at": page.retrieved_at,
-                    "retention_expires_at": expiry,
+                    "retention_expires_at": source_record_expiry,
                     "metadata": _source_record_metadata(
                         page=page,
                         campaign=campaign_segment,
@@ -379,7 +401,7 @@ class CandidateReview:
                 source_record.title = page.title
                 source_record.content_hash = page.content_hash
                 source_record.retrieved_at = page.retrieved_at
-                source_record.retention_expires_at = expiry
+                source_record.retention_expires_at = source_record_expiry
                 source_record.metadata = _source_record_metadata(
                     page=page,
                     campaign=campaign_segment,
@@ -427,7 +449,7 @@ class CandidateReview:
                 region=identity.region,
                 language=origin.language.value,
                 discovered_at=page.retrieved_at,
-                retention_expires_at=expiry,
+                retention_expires_at=candidate_expiry,
                 review_status=identity.review_status,
                 relevance_status=DiscoveryCandidate.RelevanceStatus.UNREVIEWED,
                 matched_company=identity.matched_company,
@@ -456,6 +478,11 @@ class CandidateReview:
             if pilot_budget is not None:
                 pilot_budget.candidates_retained += 1
                 pilot_budget.save(update_fields=["candidates_retained", "updated_at"])
+            if website_pilot_budget is not None:
+                website_pilot_budget.candidates_retained += 1
+                website_pilot_budget.save(
+                    update_fields=["candidates_retained", "updated_at"]
+                )
         return "created"
 
 
@@ -497,22 +524,6 @@ class DiscoveryPipelineService:
                 "website",
                 WEBSITE_RETENTION_CATEGORIES,
             )
-            if not settings.WEBSITE_ENRICHMENT_ALLOWED_DOMAINS:
-                raise SourceRetentionError(
-                    "Original-page discovery requires an explicit domain allowlist."
-                )
-            approved_domains = {
-                normalize_domain(domain)
-                for domain in settings.WEBSITE_ENRICHMENT_ALLOWED_DOMAINS
-            }
-            if any(
-                not settings.WEBSITE_TERMS_APPROVAL_REFERENCES.get(domain)
-                for domain in approved_domains
-            ):
-                raise SourceRetentionError(
-                    "Every allow-listed website needs a documented terms approval."
-                )
-
         if simulation and website_client is None:
             website_client = SimulatedDiscoveredWebsiteClient()
         search_report = self.search_discovery.discover(
@@ -530,6 +541,9 @@ class DiscoveryPipelineService:
             "raw_results": int(search_report.stats.get("raw_results", 0)),
             "search_urls_discovered": len(search_report.items),
             "pages_attempted": 0,
+            "companies_selected": 0,
+            "company_page_limit_reached": 0,
+            "company_limit_reached": 0,
             "pages_fetched": 0,
             "pages_failed": 0,
             "pages_rejected": 0,
@@ -555,16 +569,65 @@ class DiscoveryPipelineService:
             return DiscoveryPipelineReport(stats=stats, errors=())
 
         pages_by_url: dict[str, DiscoveredPageInspection | None] = {}
+        pages_by_company: dict[str, int] = {}
+        company_limit = min(settings.DISCOVERY_PILOT_MAX_COMPANIES, 10)
+        pages_per_company_limit = min(
+            settings.DISCOVERY_PILOT_MAX_PAGES_PER_COMPANY,
+            3,
+        )
         for item in search_report.items:
             page = pages_by_url.get(item.url)
             if item.url not in pages_by_url:
+                domain = normalize_domain(str(item.url))
+                company = (
+                    None if simulation else _bce_declared_company_for_domain(domain)
+                )
+                company_key = (
+                    f"company:{company.pk}"
+                    if company is not None
+                    else f"domain:{domain}"
+                )
+                if (
+                    company_key not in pages_by_company
+                    and len(pages_by_company) >= company_limit
+                ):
+                    stats["company_limit_reached"] = 1
+                    break
+                if pages_by_company.get(company_key, 0) >= pages_per_company_limit:
+                    stats["company_page_limit_reached"] = (
+                        int(stats["company_page_limit_reached"]) + 1
+                    )
+                    pages_by_url[item.url] = None
+                    continue
+                if company_key not in pages_by_company:
+                    stats["companies_selected"] = int(stats["companies_selected"]) + 1
+                pages_by_company[company_key] = pages_by_company.get(company_key, 0) + 1
                 stats["pages_attempted"] = int(stats["pages_attempted"]) + 1
                 try:
+                    company_key = (
+                        f"bce:{company.enterprise_number}"
+                        if company is not None
+                        else f"domain:{hashlib.sha256(domain.encode()).hexdigest()}"
+                    )
                     page = self.page_enrichment.inspect(
                         item.url,
                         client=website_client,
                         simulation=simulation,
-                        page_budget_callback=lambda: reserve_enrichment_page(agent_run),
+                        page_budget_callback=lambda company_key=company_key: (
+                            reserve_enrichment_page(
+                                agent_run,
+                                company_key=company_key,
+                                global_pilot=not simulation,
+                            )
+                        ),
+                        request_budget_callback=(
+                            None
+                            if simulation
+                            else lambda: reserve_enrichment_http_request(
+                                agent_run,
+                                global_pilot=True,
+                            )
+                        ),
                     )
                 except PilotLimitReached as exc:
                     stats["pages_rejected"] = int(stats["pages_rejected"]) + 1
@@ -712,9 +775,7 @@ def _source_record_metadata(
         facts.append(fact_data)
     return {
         "page_type": "discovery",
-        "crawl_authorization": (
-            "simulation" if simulation else "explicit_domain_allowlist"
-        ),
+        "crawl_authorization": ("simulation" if simulation else "approved_policy"),
         "site_terms_approval_reference": (
             ""
             if simulation

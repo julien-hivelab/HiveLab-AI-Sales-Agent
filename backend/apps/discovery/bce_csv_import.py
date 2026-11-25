@@ -13,15 +13,19 @@ from apps.companies.models import Company
 from apps.companies.services import CompanyService
 from apps.discovery.bce_csv import (
     BCE_CSV_FORMAT,
+    BCE_OPEN_DATA_FORMAT,
     BceCsvCompanySource,
     BceCsvEntry,
     BceCsvError,
+    BceOpenDataCompanySource,
     _matches_regions,
 )
 from apps.discovery.models import DataSource, EstablishmentUnit, SourceRecord
 from apps.discovery.retention import (
     BCE_RETENTION_CATEGORIES,
+    BCE_SOURCE_RECORD_CATEGORIES,
     get_approved_policy,
+    require_bce_open_data_reuse_approval,
     retention_expiry,
 )
 from apps.discovery.schemas import (
@@ -43,12 +47,17 @@ class BceCsvImportService:
         source_file_id: str | None = None,
         source_date: date | None = None,
         encoding: str = "utf-8-sig",
+        source_format: str = BCE_CSV_FORMAT,
+        enterprise_numbers: list[str] | None = None,
+        postal_code_regions: dict[str, DiscoveryRegion] | None = None,
         batch_size: int = 100,
         limit: int | None = None,
         dry_run: bool = False,
         resume: bool = False,
     ) -> tuple[AgentRun, dict[str, Any]]:
         max_companies = settings.DISCOVERY_MAX_COMPANIES
+        if source_format == BCE_OPEN_DATA_FORMAT:
+            max_companies = min(max_companies, settings.DISCOVERY_PILOT_MAX_COMPANIES)
         limit = max_companies if limit is None else limit
         if batch_size < 1 or batch_size > max_companies:
             raise BceCsvError(
@@ -61,11 +70,14 @@ class BceCsvImportService:
                 f"({max_companies})."
             )
 
-        source = BceCsvCompanySource(
+        source = _build_source(
             path,
+            source_format=source_format,
             source_file_id=source_file_id,
             source_date=source_date,
             encoding=encoding,
+            enterprise_numbers=enterprise_numbers,
+            postal_code_regions=postal_code_regions,
         )
         retention_policy = None
         if not dry_run:
@@ -73,17 +85,21 @@ class BceCsvImportService:
                 "bce-csv",
                 BCE_RETENTION_CATEGORIES,
             )
+            if source_format == BCE_OPEN_DATA_FORMAT:
+                require_bce_open_data_reuse_approval()
         run_input = {
             "source_file_id": source.file.source_file_id,
             "source_date": source.file.source_date.isoformat(),
             "source_file_sha256": source.file.sha256,
             "path_name": source.file.path.name,
-            "format": BCE_CSV_FORMAT,
+            "format": source.format,
             "encoding": encoding,
             "batch_size": batch_size,
             "limit": limit,
             "regions": sorted(region.value for region in TARGET_REGIONS),
             "dry_run": dry_run,
+            "enterprise_numbers": list(getattr(source, "enterprise_numbers", ())),
+            "postal_code_regions_sha256": _region_mapping_hash(postal_code_regions),
         }
         run = self._get_run(run_input, resume=resume)
         checkpoint = int(run.result_data.get("resume_after_data_row", 0))
@@ -106,6 +122,9 @@ class BceCsvImportService:
                     continue
                 if entry.disposition == "unknown_entity_type_excluded":
                     report["unknown_entity_type_excluded"] += 1
+                    continue
+                if entry.disposition == "inactive_excluded":
+                    report["inactive_excluded"] += 1
                     continue
 
                 candidate = entry.candidate
@@ -164,11 +183,14 @@ class BceCsvImportService:
                     dry_run=dry_run,
                 )
             report["resume_after_data_row"] = max(checkpoint, source.rows_read)
-            source_after = BceCsvCompanySource(
+            source_after = _build_source(
                 source.file.path,
+                source_format=source_format,
                 source_file_id=source.file.source_file_id,
                 source_date=source.file.source_date,
                 encoding=encoding,
+                enterprise_numbers=enterprise_numbers,
+                postal_code_regions=postal_code_regions,
             )
             if source_after.file.sha256 != source.file.sha256:
                 raise BceCsvError("CSV file changed while it was being imported.")
@@ -271,7 +293,7 @@ class BceCsvImportService:
                     unit_provenance=units[3],
                     retention_expires_at=retention_expiry(
                         retention_policy,
-                        BCE_RETENTION_CATEGORIES,
+                        BCE_SOURCE_RECORD_CATEGORIES,
                         start=source.file.retrieved_at,
                     ),
                 ):
@@ -306,6 +328,7 @@ def _empty_report(run_input: dict[str, Any], dry_run: bool) -> dict[str, Any]:
         "invalid_enterprise_numbers": 0,
         "persons_excluded": 0,
         "unknown_entity_type_excluded": 0,
+        "inactive_excluded": 0,
         "duplicate_units": 0,
         "duplicates": 0,
         "duplicate_source_records": 0,
@@ -313,18 +336,70 @@ def _empty_report(run_input: dict[str, Any], dry_run: bool) -> dict[str, Any]:
     }
 
 
-def _get_data_source(source: BceCsvCompanySource) -> DataSource:
+def _build_source(
+    path: str | Path,
+    *,
+    source_format: str,
+    source_file_id: str | None,
+    source_date: date | None,
+    encoding: str,
+    enterprise_numbers: list[str] | None,
+    postal_code_regions: dict[str, DiscoveryRegion] | None,
+):
+    if source_format == BCE_CSV_FORMAT:
+        if enterprise_numbers:
+            raise BceCsvError(
+                "Enterprise number filters are only supported for official BCE "
+                "Open Data."
+            )
+        return BceCsvCompanySource(
+            path,
+            source_file_id=source_file_id,
+            source_date=source_date,
+            encoding=encoding,
+        )
+    if source_format == BCE_OPEN_DATA_FORMAT:
+        return BceOpenDataCompanySource(
+            path,
+            enterprise_numbers=enterprise_numbers or [],
+            source_file_id=source_file_id,
+            source_date=source_date,
+            postal_code_regions=postal_code_regions,
+        )
+    raise BceCsvError(f"Unsupported BCE source format: {source_format!r}.")
+
+
+def _region_mapping_hash(
+    postal_code_regions: dict[str, DiscoveryRegion] | None,
+) -> str:
+    if not postal_code_regions:
+        return ""
+    encoded = json.dumps(
+        {
+            postal_code: region.value
+            for postal_code, region in sorted(postal_code_regions.items())
+        },
+        sort_keys=True,
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _get_data_source(source) -> DataSource:
     file = source.file
     name = f"BCE CSV {file.source_file_id[:80]} {file.sha256[:12]}"
+    license_info = (
+        "Synthetic local fixture; no real-source authorization."
+        if source.format == BCE_CSV_FORMAT
+        else (
+            "Official BCE Open Data snapshot; legal-person records only, "
+            "source date and snapshot hash retained. Use remains subject to "
+            "the accepted BCE Open Data licence."
+        )
+    )
     data_source, _ = DataSource.objects.get_or_create(
         name=name,
         source_type="bce_csv",
-        defaults={
-            "license_info": (
-                "Synthetic local import format. Terms and authorization for "
-                "marketing use of real BCE data are unverified."
-            )
-        },
+        defaults={"license_info": license_info},
     )
     return data_source
 
@@ -343,6 +418,10 @@ def _upsert_company(
         attributes["is_active"] = candidate.active
     if candidate.nace_codes:
         attributes["nace_codes"] = candidate.nace_codes
+    if candidate.domain:
+        attributes["domain"] = candidate.domain
+    if candidate.website is not None:
+        attributes["website"] = str(candidate.website)
 
     existing = CompanyService.find_existing_company(candidate.enterprise_number)
     previous_values = _company_snapshot(existing) if existing is not None else None
@@ -360,6 +439,8 @@ def _company_snapshot(company: Company) -> dict[str, Any]:
     fields = (
         "name",
         "enterprise_number",
+        "domain",
+        "website",
         "address",
         "postal_code",
         "region",
@@ -381,6 +462,10 @@ def _company_differs(company: Company, candidate: CandidateCompany) -> bool:
         comparable["is_active"] = candidate.active
     if candidate.nace_codes:
         comparable["nace_codes"] = candidate.nace_codes
+    if candidate.domain:
+        comparable["domain"] = candidate.domain
+    if candidate.website is not None:
+        comparable["website"] = str(candidate.website)
     return any(
         getattr(company, field_name) != value
         for field_name, value in comparable.items()
@@ -453,7 +538,7 @@ def _unit_differs(
 
 def _upsert_source_record(
     *,
-    source: BceCsvCompanySource,
+    source,
     data_source: DataSource,
     candidate: CandidateCompany,
     company: Company,
@@ -465,7 +550,7 @@ def _upsert_source_record(
 ) -> bool:
     file = source.file
     metadata = {
-        "format": BCE_CSV_FORMAT,
+        "format": source.format,
         "source_file_id": file.source_file_id,
         "source_date": file.source_date.isoformat(),
         "source_file_sha256": file.sha256,
@@ -477,6 +562,8 @@ def _upsert_source_record(
         "enterprise_postal_code": candidate.postal_code,
         "enterprise_region": candidate.region.value,
         "enterprise_nace_codes": candidate.nace_codes,
+        "enterprise_domain": candidate.domain,
+        "enterprise_website": str(candidate.website or ""),
         "establishment_numbers": [
             unit.establishment_number for unit in candidate.establishment_units
         ],
@@ -509,8 +596,8 @@ def _upsert_source_record(
         external_id=external_id,
         defaults={
             "company": company,
-            "url": "",
-            "title": f"Local CSV import: {file.source_file_id}",
+            "url": str(candidate.provenance.url),
+            "title": candidate.provenance.title,
             "content_hash": content_hash,
             "retrieved_at": file.retrieved_at,
             "retention_expires_at": retention_expires_at,

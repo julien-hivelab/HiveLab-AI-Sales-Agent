@@ -230,6 +230,7 @@ class DiscoveryPilotUsage(models.Model):
     request_attempts = models.PositiveIntegerField(default=0)
     candidates_retained = models.PositiveIntegerField(default=0)
     enrichment_pages_attempted = models.PositiveIntegerField(default=0)
+    enrichment_http_requests_attempted = models.PositiveIntegerField(default=0)
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self) -> str:
@@ -263,6 +264,44 @@ class BravePilotBudget(models.Model):
 
     def __str__(self) -> str:
         return f"Brave pilot budget {self.key}"
+
+
+class WebsitePilotBudget(models.Model):
+    class Key(models.TextChoices):
+        S2_P06 = ("s2-p06-website", "S2-P06 website pilot")
+
+    key = models.CharField(max_length=50, choices=Key.choices, primary_key=True)
+    companies_attempted = models.PositiveIntegerField(default=0)
+    pages_attempted = models.PositiveIntegerField(default=0)
+    http_requests_attempted = models.PositiveIntegerField(default=0)
+    candidates_retained = models.PositiveIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self) -> str:
+        return f"Website pilot budget {self.key}"
+
+
+class WebsitePilotCompanyUsage(models.Model):
+    budget = models.ForeignKey(
+        WebsitePilotBudget,
+        on_delete=models.CASCADE,
+        related_name="company_usage",
+    )
+    company_key = models.CharField(max_length=255)
+    pages_attempted = models.PositiveIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["budget", "company_key"],
+                name="unique_website_pilot_company_usage",
+            )
+        ]
+        ordering = ["company_key"]
+
+    def __str__(self) -> str:
+        return f"Website pilot usage for {self.company_key}"
 
 
 class SourceRetentionPolicy(models.Model):

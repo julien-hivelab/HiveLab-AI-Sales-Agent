@@ -152,6 +152,15 @@ DISCOVERY_PILOT_MAX_CANDIDATES = int(
 DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES = int(
     os.environ.get("DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES", "30")
 )
+DISCOVERY_PILOT_MAX_HTTP_REQUESTS = int(
+    os.environ.get("DISCOVERY_PILOT_MAX_HTTP_REQUESTS", "30")
+)
+DISCOVERY_PILOT_MAX_COMPANIES = int(
+    os.environ.get("DISCOVERY_PILOT_MAX_COMPANIES", "10")
+)
+DISCOVERY_PILOT_MAX_PAGES_PER_COMPANY = int(
+    os.environ.get("DISCOVERY_PILOT_MAX_PAGES_PER_COMPANY", "3")
+)
 BRAVE_SEARCH_RESULT_STORAGE_APPROVED = (
     os.environ.get("BRAVE_SEARCH_RESULT_STORAGE_APPROVED", "false").casefold() == "true"
 )
@@ -163,6 +172,12 @@ BRAVE_SEARCH_PRICE_CONFIRMED = (
 )
 BRAVE_SEARCH_PRICE_REFERENCE = os.environ.get(
     "BRAVE_SEARCH_PRICE_REFERENCE", ""
+).strip()
+BCE_OPEN_DATA_REUSE_APPROVED = (
+    os.environ.get("BCE_OPEN_DATA_REUSE_APPROVED", "false").casefold() == "true"
+)
+BCE_OPEN_DATA_REUSE_APPROVAL_REFERENCE = os.environ.get(
+    "BCE_OPEN_DATA_REUSE_APPROVAL_REFERENCE", ""
 ).strip()
 
 
@@ -188,6 +203,9 @@ if (
         DISCOVERY_PILOT_MAX_BRAVE_REQUESTS,
         DISCOVERY_PILOT_MAX_CANDIDATES,
         DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES,
+        DISCOVERY_PILOT_MAX_HTTP_REQUESTS,
+        DISCOVERY_PILOT_MAX_COMPANIES,
+        DISCOVERY_PILOT_MAX_PAGES_PER_COMPANY,
     )
     < 1
 ):
@@ -196,10 +214,14 @@ if (
     DISCOVERY_PILOT_MAX_BRAVE_REQUESTS > 6
     or DISCOVERY_PILOT_MAX_CANDIDATES > 15
     or DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES > 30
+    or DISCOVERY_PILOT_MAX_HTTP_REQUESTS > 30
+    or DISCOVERY_PILOT_MAX_COMPANIES > 10
+    or DISCOVERY_PILOT_MAX_PAGES_PER_COMPANY > 3
 ):
     raise RuntimeError(
         "Discovery pilot limits cannot exceed 6 requests, 15 candidates, "
-        "or 30 enrichment pages."
+        "30 enrichment pages, 30 HTTP requests, 10 companies, or 3 pages per "
+        "company."
     )
 DISCOVERY_WORKER_QUEUES = tuple(
     queue.strip().casefold()
@@ -243,6 +265,9 @@ for _approval in os.environ.get("WEBSITE_TERMS_APPROVAL_REFERENCES", "").split("
     if normalized_domain.startswith("www."):
         normalized_domain = normalized_domain[4:]
     WEBSITE_TERMS_APPROVAL_REFERENCES[normalized_domain] = _reference.strip()
+WEBSITE_AUTO_DOMAIN_ADMISSION_POLICY_REFERENCE = os.environ.get(
+    "WEBSITE_AUTO_DOMAIN_ADMISSION_POLICY_REFERENCE", ""
+).strip()
 WEBSITE_ENRICHMENT_CONNECT_TIMEOUT = float(
     os.environ.get("WEBSITE_ENRICHMENT_CONNECT_TIMEOUT", "3")
 )

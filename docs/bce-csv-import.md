@@ -1,11 +1,14 @@
-# Import CSV BCE (format de fixture synthétique)
+# Import CSV BCE
+
+La politique du pilote S2-P06 est définie dans
+[HIVELAB-WEB-ACCESS-POLICY-001](./HIVELAB-WEB-ACCESS-POLICY-001.md).
 
 ## Limites du format
 
-Le format accepté par `import_bce_csv` est un contrat **local et synthétique**,
-`hivelab-bce-synthetic-v1`; il ne décrit pas le format officiel BCE. Aucun fichier
-BCE officiel n'est fourni dans le workspace. Ne passez pas les fichiers Open Data
-bruts à cette commande et ne présentez pas un import de fixture comme un import BCE.
+Le format synthétique accepté par `import_bce_csv` est un contrat **local**,
+`hivelab-bce-synthetic-v1`; il ne décrit pas le format officiel BCE. Les fichiers
+Open Data officiels doivent être passés avec le format `kbo-open-data-1.0.0`
+décrit ci-dessous; ils ne sont jamais interprétés comme des fixtures synthétiques.
 
 Le format est en CSV avec une ligne par entreprise ou par unité d'établissement.
 Les lignes d'une même entreprise doivent être contiguës et répéter ses champs. Une
@@ -78,7 +81,7 @@ confirmées avant tout branchement à des données réelles ou usage en marketin
 Les régions d'un export réel ne seront pas déduites des codes postaux tant qu'une
 correspondance officielle documentée ne sera pas validée.
 
-## Source BCE officielle et import réel
+## Source BCE officielle
 
 La source en masse à utiliser est [BCE Open Data du SPF Economie](https://economie.fgov.be/fr/themes/entreprises/banque-carrefour-des/services-pour-tous/reutilisation-de-donnees/banque-carrefour-des-0),
 et non le Public Search. Le SPF indique que les fichiers complets et les fichiers
@@ -98,14 +101,44 @@ date de mise à jour. Le Public Search, lui, interdit la réutilisation de ses d
 et le téléchargement systématique ou ininterrompu; ne l'utilisez pas pour constituer
 la liste du pilote.
 
-L'adaptateur actuel ne sait pas encore lire les fichiers officiels ni préserver leur
-provenance et leur licence : il écrit explicitement une provenance synthétique et
-des droits non vérifiés. Avant tout import réel, il faut donc ajouter et tester un
-mapping versionné du Cookbook vers le schéma interne, conserver la source, la date
-de publication, l'empreinte du fichier et la référence d'acceptation de licence, et
-exclure les entités enregistrées personnes physiques. Après ce mapping seulement,
-le flux prévu est : télécharger le fichier complet via le portail autorisé, valider
-un échantillon avec le Cookbook, convertir en `hivelab-bce-synthetic-v1`, lancer
-`import_bce_csv --dry-run --limit 10`, vérifier les rejets et la provenance, puis
-autoriser séparément l'import persistant. Les fichiers de modifications ne doivent
-pas être appliqués avant confirmation de leur sémantique et de l'ordre de reprise.
+Une importation persistante de l'archive officielle exige une confirmation
+distincte de l'acceptation de cette licence via
+`BCE_OPEN_DATA_REUSE_APPROVED=true` et
+`BCE_OPEN_DATA_REUSE_APPROVAL_REFERENCE=<référence>`. Ces paramètres ne sont pas
+activés par défaut et ne peuvent pas être remplacés par l'approbation de la
+politique interne de rétention. Les données de personnes physiques restent exclues.
+
+L'adaptateur `kbo-open-data-1.0.0` lit un ZIP complet de version `1.0.0` et exige
+une liste explicite de 1 à 10 numéros BCE. Il valide les colonnes utilisées dans
+`meta.csv`, `enterprise.csv`, `denomination.csv`, `address.csv`, `activity.csv` et
+`contact.csv`. Les champs mappés sont les numéros BCE, le statut, le type d'entité,
+la dénomination de type `001`, l'adresse `REGO`, les activités `MAIN` de la version
+NACE numérique la plus récente, et les contacts `EntityContact=ENT` /
+`ContactType=WEB`. Les adresses de personnes physiques et les lignes contact
+autres que `WEB` ne sont pas conservées. Le fichier `establishment.csv` n'est pas
+encore importé.
+
+Le format officiel ne fournit pas directement une région dans les colonnes lues.
+Sans correspondance régionale externe vérifiée, la région reste `unknown` et
+l'entreprise est écartée du ciblage Wallonie/Bruxelles. `--region-map` accepte un
+objet JSON séparé, dont les clés sont des codes postaux belges à quatre chiffres et
+les valeurs des régions de `DiscoveryRegion`; cette correspondance doit provenir
+d'une source officielle documentée et n'est pas déduite par l'importeur.
+
+Exemple de validation sans écriture métier:
+
+```powershell
+python manage.py import_bce_csv .\KboOpenData_full.zip `
+  --format kbo-open-data-1.0.0 `
+  --enterprise-number 0400522797 `
+  --region-map .\statbel-postal-regions.json `
+  --limit 1 `
+  --dry-run
+```
+
+Le `SnapshotDate`, le numéro d'extraction, la version et le SHA-256 du ZIP sont
+conservés comme provenance. Les mises à jour incrémentales ne sont pas acceptées :
+leur sémantique doit être documentée séparément avant implémentation. Une importation persistante exige toujours une politique BCE approuvée, la
+confirmation distincte de l'acceptation de la licence et respecte le plafond de
+24 mois de HIVELAB-WEB-ACCESS-POLICY-001. Aucune durée contractuelle maximale de
+conservation n'est déduite de ce plafond interne.

@@ -1,8 +1,16 @@
 from decimal import Decimal
 
 from django.conf import settings
+from django.utils import timezone
 
-from apps.discovery.models import BravePilotBudget, SourceRetentionPolicy
+from apps.companies.models import Company
+from apps.discovery.bce_csv import BCE_OPEN_DATA_FORMAT
+from apps.discovery.models import (
+    BravePilotBudget,
+    SourceRecord,
+    SourceRetentionPolicy,
+    WebsitePilotBudget,
+)
 from apps.discovery.pilot_queries import (
     BRAVE_PILOT_MAX_QUERIES,
     BRAVE_PILOT_MAX_REQUESTS,
@@ -15,9 +23,264 @@ from apps.discovery.retention import (
     WEBSITE_RETENTION_CATEGORIES,
     SourceRetentionError,
     get_approved_policy,
+    require_bce_open_data_reuse_approval,
     require_brave_storage_approval,
 )
 from apps.discovery.retention_purge import run_retention_purge
+
+
+def s2p06_website_pilot_preflight() -> dict[str, object]:
+    checks = []
+
+    def add(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": ok, "detail": detail})
+
+    company_candidates = list(
+        Company.objects.filter(
+            enterprise_number__isnull=False,
+            is_active=True,
+            region__in=("wallonia", "brussels"),
+            source_records__source__source_type="bce_csv",
+            source_records__retention_expires_at__gt=timezone.now(),
+            source_records__metadata__format=BCE_OPEN_DATA_FORMAT,
+            source_records__metadata__enterprise_active=True,
+            source_records__metadata__enterprise_region__in=(
+                "wallonia",
+                "brussels",
+            ),
+        )
+        .exclude(domain="")
+        .distinct()
+        .order_by("enterprise_number")[:11]
+    )
+    company_by_id = {company.pk: company for company in company_candidates}
+    provenance_records = SourceRecord.objects.filter(
+        company_id__in=company_by_id,
+        source__source_type="bce_csv",
+        retention_expires_at__gt=timezone.now(),
+        metadata__format=BCE_OPEN_DATA_FORMAT,
+        metadata__enterprise_active=True,
+        metadata__enterprise_region__in=("wallonia", "brussels"),
+    ).values_list("company_id", "metadata")
+    matching_company_ids = {
+        company_id
+        for company_id, metadata in provenance_records
+        if isinstance(metadata, dict)
+        and metadata.get("enterprise_domain") == company_by_id[company_id].domain
+    }
+    companies = [
+        company for company in company_candidates if company.pk in matching_company_ids
+    ]
+    selected = companies[:10]
+    add(
+        "Official BCE companies",
+        bool(selected) and len(companies) <= 10,
+        (
+            f"{len(selected)} active regional company(ies) with unexpired "
+            "official BCE provenance; maximum=10"
+            if selected
+            else "no eligible official BCE companies are imported"
+        ),
+    )
+    try:
+        require_bce_open_data_reuse_approval()
+    except SourceRetentionError as exc:
+        add("BCE Open Data license acceptance", False, str(exc))
+    else:
+        add(
+            "BCE Open Data license acceptance",
+            True,
+            "explicit license-acceptance reference configured",
+        )
+    domains = sorted({company.domain for company in selected if company.domain})
+    ambiguous_domains = sorted(
+        domain
+        for domain in domains
+        if Company.objects.filter(
+            enterprise_number__isnull=False,
+            domain=domain,
+            is_active=True,
+            region__in=("wallonia", "brussels"),
+            source_records__source__source_type="bce_csv",
+            source_records__retention_expires_at__gt=timezone.now(),
+            source_records__metadata__format=BCE_OPEN_DATA_FORMAT,
+            source_records__metadata__enterprise_active=True,
+            source_records__metadata__enterprise_region__in=(
+                "wallonia",
+                "brussels",
+            ),
+            source_records__metadata__enterprise_domain=domain,
+        )
+        .distinct()
+        .count()
+        != 1
+    )
+    terms_missing = sorted(
+        domain
+        for domain in domains
+        if not settings.WEBSITE_TERMS_APPROVAL_REFERENCES.get(domain)
+    )
+    add(
+        "Domain identity",
+        bool(domains) and not ambiguous_domains,
+        (
+            "BCE-declared domains map unambiguously to active regional legal entities"
+            if domains and not ambiguous_domains
+            else (
+                "ambiguous BCE domains: " + ", ".join(ambiguous_domains)
+                if ambiguous_domains
+                else "no BCE-declared domains are available"
+            )
+        ),
+    )
+    add(
+        "External terms references",
+        bool(domains) and not terms_missing,
+        (
+            "a domain-specific external terms approval reference is configured "
+            "for every candidate"
+            if domains and not terms_missing
+            else (
+                "missing approval reference for: " + ", ".join(terms_missing)
+                if terms_missing
+                else "no candidate domains to verify"
+            )
+        ),
+    )
+    add(
+        "Internal domain-admission policy",
+        settings.WEBSITE_AUTO_DOMAIN_ADMISSION_POLICY_REFERENCE
+        == "HIVELAB-WEB-ACCESS-POLICY-001",
+        (
+            "approved internal policy reference configured"
+            if settings.WEBSITE_AUTO_DOMAIN_ADMISSION_POLICY_REFERENCE
+            == "HIVELAB-WEB-ACCESS-POLICY-001"
+            else "approved internal policy reference is missing or mismatched"
+        ),
+    )
+    add(
+        "Brave Search disabled",
+        not settings.WEB_SEARCH_ENABLED,
+        "disabled for S2-P06"
+        if not settings.WEB_SEARCH_ENABLED
+        else "must be disabled",
+    )
+    add(
+        "Direct original-page fetch enabled",
+        settings.DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED,
+        (
+            "enabled; command itself remains network-inactive"
+            if settings.DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED
+            else "disabled pending explicit authorization"
+        ),
+    )
+    add(
+        "Recursive website crawler disabled",
+        not settings.WEBSITE_ENRICHMENT_ENABLED,
+        (
+            "disabled; only explicitly selected original pages may be fetched"
+            if not settings.WEBSITE_ENRICHMENT_ENABLED
+            else "must be disabled for the S2-P06 pilot"
+        ),
+    )
+    add(
+        "Website retention",
+        _policy_is_approved("website", WEBSITE_RETENTION_CATEGORIES),
+        "approved and audited website retention policy is configured",
+    )
+    add(
+        "Website limits",
+        (
+            1 <= settings.DISCOVERY_PILOT_MAX_COMPANIES <= 10
+            and 1 <= settings.DISCOVERY_PILOT_MAX_PAGES_PER_COMPANY <= 3
+            and 1 <= settings.DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES <= 30
+            and 1 <= settings.DISCOVERY_PILOT_MAX_HTTP_REQUESTS <= 30
+            and 1 <= settings.DISCOVERY_PILOT_MAX_CANDIDATES <= 15
+        ),
+        (
+            f"companies={min(settings.DISCOVERY_PILOT_MAX_COMPANIES, 10)}; "
+            f"pages/company={min(settings.DISCOVERY_PILOT_MAX_PAGES_PER_COMPANY, 3)}; "
+            f"pages={min(settings.DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES, 30)}; "
+            f"HTTP requests={min(settings.DISCOVERY_PILOT_MAX_HTTP_REQUESTS, 30)}; "
+            f"candidates={min(settings.DISCOVERY_PILOT_MAX_CANDIDATES, 15)}"
+        ),
+    )
+    usage = WebsitePilotBudget.objects.filter(pk=WebsitePilotBudget.Key.S2_P06).first()
+    used = {
+        "companies": usage.companies_attempted if usage else 0,
+        "pages": usage.pages_attempted if usage else 0,
+        "http_requests": usage.http_requests_attempted if usage else 0,
+        "candidates": usage.candidates_retained if usage else 0,
+    }
+    remaining = {
+        "companies": max(
+            0, min(settings.DISCOVERY_PILOT_MAX_COMPANIES, 10) - used["companies"]
+        ),
+        "pages": max(
+            0, min(settings.DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES, 30) - used["pages"]
+        ),
+        "http_requests": max(
+            0,
+            min(settings.DISCOVERY_PILOT_MAX_HTTP_REQUESTS, 30) - used["http_requests"],
+        ),
+        "candidates": max(
+            0, min(settings.DISCOVERY_PILOT_MAX_CANDIDATES, 15) - used["candidates"]
+        ),
+    }
+    add(
+        "Persistent pilot quota",
+        all(value > 0 for value in remaining.values()),
+        (
+            f"remaining companies={remaining['companies']}; "
+            f"pages={remaining['pages']}; HTTP requests={remaining['http_requests']}; "
+            f"candidates={remaining['candidates']}"
+        ),
+    )
+    required_queues = {"discovery", "research"}
+    configured_queues = set(settings.DISCOVERY_WORKER_QUEUES)
+    add(
+        "Outreach isolation",
+        configured_queues == required_queues,
+        (
+            "worker queues are discovery,research only"
+            if configured_queues == required_queues
+            else "worker queues must be exactly discovery,research"
+        ),
+    )
+    try:
+        purge_run = run_retention_purge(dry_run=True)
+    except Exception as exc:
+        add("Retention purge", False, f"dry-run failed: {type(exc).__name__}")
+    else:
+        purge_ok = purge_run.status == "succeeded"
+        add(
+            "Retention purge",
+            purge_ok,
+            (
+                "dry-run completed; no records were deleted"
+                if purge_ok
+                else f"dry-run status={purge_run.status}"
+            ),
+        )
+
+    return {
+        "ready": all(item["ok"] for item in checks),
+        "checks": checks,
+        "domains": [
+            {
+                "name": company.name,
+                "enterprise_number": company.enterprise_number,
+                "region": company.region,
+                "domain": company.domain,
+                "bce_declared_not_site_verified": True,
+                "terms_reference_configured": bool(
+                    settings.WEBSITE_TERMS_APPROVAL_REFERENCES.get(company.domain)
+                ),
+            }
+            for company in selected
+        ],
+        "usage": {"used": used, "remaining": remaining},
+    }
 
 
 def brave_pilot_preflight() -> dict[str, object]:
@@ -281,3 +544,11 @@ def _add_policy_check(add, label, source_key, categories) -> None:
         add(label, False, str(exc))
     else:
         add(label, True, "approved policy covers all required categories")
+
+
+def _policy_is_approved(source_key, categories) -> bool:
+    try:
+        get_approved_policy(source_key, categories)
+    except SourceRetentionError:
+        return False
+    return True

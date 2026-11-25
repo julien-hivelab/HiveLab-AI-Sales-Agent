@@ -15,9 +15,11 @@ from django.db import connection, transaction
 from django.utils import timezone
 
 from apps.companies.models import Company
+from apps.discovery.bce_csv import BCE_OPEN_DATA_FORMAT
 from apps.discovery.models import DataSource, SourceRecord
 from apps.discovery.retention import (
     WEBSITE_RETENTION_CATEGORIES,
+    WEBSITE_SOURCE_RECORD_CATEGORIES,
     SourceRetentionPolicy,
     get_approved_policy,
     retention_expiry,
@@ -568,11 +570,16 @@ class DiscoveredPageEnrichment:
         client: SafeWebsiteHttpClient | None = None,
         simulation: bool = False,
         page_budget_callback: Callable[[], None] | None = None,
+        request_budget_callback: Callable[[], None] | None = None,
     ) -> DiscoveredPageInspection:
         if not simulation:
             if not settings.DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED:
                 raise WebsiteFetchError(
                     "Original-page discovery is disabled; enable it explicitly."
+                )
+            if page_budget_callback is None or request_budget_callback is None:
+                raise WebsiteFetchError(
+                    "Original-page discovery requires reserved pilot quotas."
                 )
             get_approved_policy(
                 "website",
@@ -599,9 +606,9 @@ class DiscoveredPageEnrichment:
                 _normalize_domain(value)
                 for value in settings.WEBSITE_ENRICHMENT_ALLOWED_DOMAINS
             }
-            if domain not in allowed_domains:
+            if not _is_domain_admitted(domain, allowed_domains):
                 raise WebsiteFetchError(
-                    "Website domain is not explicitly allow-listed."
+                    "Website domain is not admitted by the approved policy."
                 )
             if not settings.WEBSITE_TERMS_APPROVAL_REFERENCES.get(domain):
                 raise WebsiteFetchError(
@@ -622,8 +629,18 @@ class DiscoveredPageEnrichment:
         if page_budget_callback is not None:
             page_budget_callback()
 
-        robots = RobotsPolicy(client)
-        response = client.get(normalized_url, authorize_url=robots.allows)
+        robots = RobotsPolicy(
+            client,
+            request_budget_callback=request_budget_callback,
+        )
+        if request_budget_callback is None:
+            response = client.get(normalized_url, authorize_url=robots.allows)
+        else:
+            response = client.get(
+                normalized_url,
+                authorize_url=robots.allows,
+                request_budget_callback=request_budget_callback,
+            )
         if response.status_code != 200:
             raise WebsiteFetchError(
                 f"Original page returned HTTP {response.status_code}.",
@@ -671,11 +688,16 @@ class CompanyEnrichmentService:
         simulation: bool = False,
         dry_run: bool = False,
         page_budget_callback: Callable[[], None] | None = None,
+        request_budget_callback: Callable[[], None] | None = None,
     ) -> CompanyEnrichmentReport:
         if simulation and (
             client is None or not getattr(client, "is_simulated", False)
         ):
             raise ValueError("Simulation requires an explicit simulated HTTP client.")
+        if not simulation and not settings.WEBSITE_ENRICHMENT_ENABLED:
+            raise WebsiteFetchError(
+                "Website enrichment is disabled; enable it explicitly."
+            )
         retention_policy = None
         if not simulation:
             retention_policy = get_approved_policy(
@@ -683,10 +705,6 @@ class CompanyEnrichmentService:
                 WEBSITE_RETENTION_CATEGORIES,
             )
         if client is None:
-            if not settings.WEBSITE_ENRICHMENT_ENABLED:
-                raise WebsiteFetchError(
-                    "Website enrichment is disabled; enable it explicitly."
-                )
             client = SafeWebsiteHttpClient(
                 connect_timeout=settings.WEBSITE_ENRICHMENT_CONNECT_TIMEOUT,
                 read_timeout=settings.WEBSITE_ENRICHMENT_READ_TIMEOUT,
@@ -705,7 +723,10 @@ class CompanyEnrichmentService:
         if page_limit < 1:
             raise ValueError("max_pages_per_domain must be positive.")
 
-        robots = RobotsPolicy(client)
+        robots = RobotsPolicy(
+            client,
+            request_budget_callback=request_budget_callback,
+        )
         allowed_domains = {
             _normalize_domain(domain)
             for domain in settings.WEBSITE_ENRICHMENT_ALLOWED_DOMAINS
@@ -763,6 +784,16 @@ class CompanyEnrichmentService:
                     WebsiteFetchError("Website domain is not explicitly allow-listed."),
                 )
                 continue
+            elif not settings.WEBSITE_TERMS_APPROVAL_REFERENCES.get(domain):
+                self._record_error(
+                    errors,
+                    company,
+                    start_url,
+                    WebsiteFetchError(
+                        "Website terms approval is not configured for this domain."
+                    ),
+                )
+                continue
             if data_source is None and not dry_run:
                 data_source = get_website_data_source(simulation=simulation)
 
@@ -813,10 +844,17 @@ class CompanyEnrichmentService:
                 if page_budget_callback is not None:
                     page_budget_callback()
                 try:
-                    response = client.get(
-                        requested_url,
-                        authorize_url=robots.allows,
-                    )
+                    if request_budget_callback is None:
+                        response = client.get(
+                            requested_url,
+                            authorize_url=robots.allows,
+                        )
+                    else:
+                        response = client.get(
+                            requested_url,
+                            authorize_url=robots.allows,
+                            request_budget_callback=request_budget_callback,
+                        )
                 except RobotsDisallowed as exc:
                     stats["robots_denied"] = int(stats["robots_denied"]) + 1
                     self._record_error(errors, company, requested_url, exc)
@@ -1108,13 +1146,19 @@ def _persist_page(
             )
         retention_expires_at = retention_expiry(
             retention_policy,
-            WEBSITE_RETENTION_CATEGORIES,
+            WEBSITE_SOURCE_RECORD_CATEGORIES,
             start=retrieved_at,
         )
     metadata = {
         "page_type": page_type,
-        "crawl_authorization": (
-            "simulation" if simulation else "explicit_domain_allowlist"
+        "crawl_authorization": ("simulation" if simulation else "approved_policy"),
+        "site_terms_approval_reference": (
+            ""
+            if simulation
+            else settings.WEBSITE_TERMS_APPROVAL_REFERENCES.get(
+                _domain_key(response.url),
+                "",
+            )
         ),
         "verification_status": FACT_VERIFICATION_STATUS,
         "retrieved_at": retrieved_at.isoformat(),
@@ -1251,6 +1295,39 @@ def _same_company_site(first_url: str, second_url: str) -> bool:
 
 def _domain_key(url: str) -> str:
     return _normalize_domain(urlsplit(url).hostname or "")
+
+
+def _is_domain_admitted(domain: str, allowed_domains: set[str]) -> bool:
+    if domain in allowed_domains:
+        return True
+    if (
+        settings.WEBSITE_AUTO_DOMAIN_ADMISSION_POLICY_REFERENCE
+        != "HIVELAB-WEB-ACCESS-POLICY-001"
+    ):
+        return False
+    return _bce_declared_company_for_domain(domain) is not None
+
+
+def _bce_declared_company_for_domain(domain: str) -> Company | None:
+    companies = list(
+        Company.objects.filter(
+            domain=domain,
+            is_active=True,
+            region__in=("wallonia", "brussels"),
+            source_records__source__source_type="bce_csv",
+            source_records__retention_expires_at__gt=timezone.now(),
+            source_records__metadata__format=BCE_OPEN_DATA_FORMAT,
+            source_records__metadata__enterprise_domain=domain,
+            source_records__metadata__enterprise_active=True,
+            source_records__metadata__enterprise_region__in=(
+                "wallonia",
+                "brussels",
+            ),
+        )
+        .distinct()
+        .order_by("pk")[:2]
+    )
+    return companies[0] if len(companies) == 1 else None
 
 
 def _normalize_domain(value: str) -> str:

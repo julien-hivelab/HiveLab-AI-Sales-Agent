@@ -19,6 +19,7 @@ from apps.discovery.models import (
 from apps.discovery.retention import (
     RETENTION_FIELDS,
     SOURCE_RECORD_CATEGORIES,
+    SOURCE_RECORD_EXPIRY_CATEGORIES,
     get_approved_policy,
     source_type_for_key,
 )
@@ -67,6 +68,9 @@ def run_retention_purge(*, dry_run: bool = True, batch_size: int = DEFAULT_BATCH
             counts = _preview_counts(now)
         else:
             counts = _purge_expired_candidates(run, counts, batch_size, now)
+            counts = _purge_expired_signals(run, counts, batch_size, now)
+            counts = _purge_expired_technical_metadata(run, counts, batch_size, now)
+            counts = _purge_expired_technical_logs(run, counts, batch_size, now)
             counts = _purge_expired_source_records(run, counts, batch_size, now)
             counts = _purge_expired_brave_audit(run, counts, batch_size, now)
 
@@ -116,6 +120,8 @@ def _empty_counts() -> dict[str, int]:
         "candidates": 0,
         "source_records": 0,
         "signals": 0,
+        "technical_metadata_records": 0,
+        "technical_logs": 0,
         "companies": 0,
         "establishment_units": 0,
         "brave_request_attempts": 0,
@@ -131,8 +137,21 @@ def _preview_counts(now) -> dict[str, int]:
     expired_records = SourceRecord.objects.filter(source_query)
     counts["source_records"] = expired_records.count()
     counts["signals"] = CompanySignal.objects.filter(
-        source_record__in=expired_records
+        Q(retention_expires_at__lte=now) | Q(source_record__in=expired_records)
     ).count()
+    website_cutoff = _source_category_cutoff("website", "technical_metadata", now)
+    if website_cutoff is not None:
+        counts["technical_metadata_records"] = (
+            SourceRecord.objects.filter(
+                source__source_type="website",
+                retrieved_at__lte=website_cutoff,
+            )
+            .filter(
+                Q(metadata__has_key="page_type") | Q(metadata__has_key="redirect_count")
+            )
+            .count()
+        )
+    counts["technical_logs"] = _expired_technical_logs_query(now).count()
     counts["companies"] = (
         expired_records.filter(source__source_type="bce_csv")
         .exclude(company_id__isnull=True)
@@ -170,8 +189,10 @@ def _expired_source_records_query(now):
             policy = get_approved_policy(source_key, categories)
         except PermissionError:
             continue
+        expiry_categories = SOURCE_RECORD_EXPIRY_CATEGORIES[source_key]
         expiry_days = min(
-            getattr(policy, RETENTION_FIELDS[category]) for category in categories
+            getattr(policy, RETENTION_FIELDS[category])
+            for category in expiry_categories
         )
         cutoff = now - timedelta(days=expiry_days)
         query |= Q(
@@ -180,6 +201,110 @@ def _expired_source_records_query(now):
             retrieved_at__lte=cutoff,
         )
     return query
+
+
+def _source_category_cutoff(source_key, category, now):
+    try:
+        policy = get_approved_policy(source_key, (category,))
+    except PermissionError:
+        return None
+    return now - timedelta(days=getattr(policy, RETENTION_FIELDS[category]))
+
+
+def _expired_technical_logs_query(now):
+    query = Q(pk__in=[])
+    for source_key, workflow_types in (
+        ("bce-csv", ("bce_csv_import",)),
+        (
+            "website",
+            ("discovery_orchestration", "prospect_discovery", "website_enrichment"),
+        ),
+    ):
+        cutoff = _source_category_cutoff(source_key, "technical_metadata", now)
+        if cutoff is not None:
+            query |= Q(
+                workflow_type__in=workflow_types,
+                status__in=[AgentRun.Status.COMPLETED, AgentRun.Status.FAILED],
+                finished_at__lte=cutoff,
+            )
+    return AgentRun.objects.filter(query).exclude(
+        input_data={},
+        result_data={},
+        error_message="",
+    )
+
+
+def _purge_expired_signals(run, counts, batch_size, now):
+    while True:
+        ids = list(
+            CompanySignal.objects.filter(retention_expires_at__lte=now)
+            .order_by("retention_expires_at", "pk")
+            .values_list("pk", flat=True)[:batch_size]
+        )
+        if not ids:
+            return counts
+        with transaction.atomic():
+            CompanySignal.objects.filter(pk__in=ids).delete()
+            batch_counts = {**counts, "signals": counts["signals"] + len(ids)}
+            _save_progress(run, batch_counts)
+        counts = batch_counts
+
+
+def _purge_expired_technical_metadata(run, counts, batch_size, now):
+    cutoff = _source_category_cutoff("website", "technical_metadata", now)
+    if cutoff is None:
+        return counts
+    while True:
+        records = list(
+            SourceRecord.objects.filter(
+                source__source_type="website",
+                retrieved_at__lte=cutoff,
+            )
+            .filter(
+                Q(metadata__has_key="page_type") | Q(metadata__has_key="redirect_count")
+            )
+            .order_by("retrieved_at", "pk")[:batch_size]
+        )
+        if not records:
+            return counts
+        with transaction.atomic():
+            for record in records:
+                metadata = dict(record.metadata)
+                for key in ("page_type", "redirect_count"):
+                    metadata.pop(key, None)
+                record.metadata = metadata
+                record.save(update_fields=["metadata"])
+            batch_counts = {
+                **counts,
+                "technical_metadata_records": (
+                    counts["technical_metadata_records"] + len(records)
+                ),
+            }
+            _save_progress(run, batch_counts)
+        counts = batch_counts
+
+
+def _purge_expired_technical_logs(run, counts, batch_size, now):
+    while True:
+        ids = list(
+            _expired_technical_logs_query(now)
+            .order_by("finished_at", "pk")
+            .values_list("pk", flat=True)[:batch_size]
+        )
+        if not ids:
+            return counts
+        with transaction.atomic():
+            AgentRun.objects.filter(pk__in=ids).update(
+                input_data={},
+                result_data={},
+                error_message="",
+            )
+            batch_counts = {
+                **counts,
+                "technical_logs": counts["technical_logs"] + len(ids),
+            }
+            _save_progress(run, batch_counts)
+        counts = batch_counts
 
 
 def _purge_expired_candidates(run, counts, batch_size, now):

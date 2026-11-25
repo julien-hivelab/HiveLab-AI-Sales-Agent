@@ -1,5 +1,6 @@
 import gzip
 import hashlib
+from datetime import timedelta
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -7,6 +8,7 @@ from django.test import override_settings
 from django.utils import timezone
 
 from apps.companies.models import Company
+from apps.discovery.bce_csv import BCE_OPEN_DATA_FORMAT
 from apps.discovery.models import DataSource, SourceRecord, SourceRetentionPolicy
 from apps.discovery.safe_http import (
     RobotsDisallowed,
@@ -17,6 +19,8 @@ from apps.discovery.safe_http import (
 )
 from apps.discovery.website_enrichment import (
     CompanyEnrichmentService,
+    DiscoveredPageEnrichment,
+    _is_domain_admitted,
     parse_website_page,
 )
 
@@ -27,10 +31,15 @@ PUBLIC_IP = "93.184.216.34"
 
 @pytest.fixture(autouse=True)
 def allow_test_domains(settings):
+    settings.WEBSITE_ENRICHMENT_ENABLED = True
     settings.WEBSITE_ENRICHMENT_ALLOWED_DOMAINS = (
         "example.test",
         "hivelab.example.test",
     )
+    settings.WEBSITE_TERMS_APPROVAL_REFERENCES = {
+        "example.test": "test-only",
+        "hivelab.example.test": "test-only",
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -54,6 +63,65 @@ def approved_website_retention_policy(db):
         technical_metadata_retention_days=30,
         audit_metadata_retention_days=30,
     )
+
+
+def test_automatic_domain_admission_requires_unique_active_regional_official_bce():
+    now = timezone.now()
+    company = Company.objects.create(
+        name="Example Legal Company",
+        enterprise_number="0400522797",
+        domain="example.test",
+        website="https://example.test/",
+        region="wallonia",
+        is_active=True,
+    )
+    source = DataSource.objects.create(
+        name="Official BCE Open Data",
+        source_type="bce_csv",
+    )
+    record = SourceRecord.objects.create(
+        company=company,
+        source=source,
+        external_id="official-bce-record",
+        url="https://local.invalid/bce/snapshot",
+        content_hash="a" * 64,
+        retrieved_at=now,
+        retention_expires_at=now + timedelta(days=365),
+        metadata={
+            "format": BCE_OPEN_DATA_FORMAT,
+            "enterprise_domain": "example.test",
+            "enterprise_active": True,
+            "enterprise_region": "wallonia",
+        },
+    )
+
+    with override_settings(
+        WEBSITE_AUTO_DOMAIN_ADMISSION_POLICY_REFERENCE=(
+            "HIVELAB-WEB-ACCESS-POLICY-001"
+        ),
+        WEBSITE_ENRICHMENT_ALLOWED_DOMAINS=(),
+    ):
+        assert _is_domain_admitted("example.test", set())
+        record.retention_expires_at = now - timedelta(seconds=1)
+        record.save(update_fields=["retention_expires_at"])
+        assert not _is_domain_admitted("example.test", set())
+
+        record.retention_expires_at = now + timedelta(days=365)
+        record.save(update_fields=["retention_expires_at"])
+        record.metadata["format"] = "synthetic"
+        record.save(update_fields=["metadata"])
+        assert not _is_domain_admitted("example.test", set())
+
+
+def test_original_page_fetch_requires_server_side_quota_reservations():
+    client, requests = make_client({"/": html_response("<p>Not fetched</p>")})
+    with override_settings(DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED=True):
+        with pytest.raises(WebsiteFetchError, match="requires reserved pilot quotas"):
+            DiscoveredPageEnrichment().inspect(
+                "https://example.test/",
+                client=client,
+            )
+    assert requests == []
 
 
 class FakeHttpResponse:
@@ -282,6 +350,73 @@ def test_redirect_limit_is_enforced():
     )
     with pytest.raises(WebsiteFetchError, match="Maximum redirect"):
         client.get("https://example.test/")
+
+
+def test_http_budget_reserves_robots_and_each_redirect_attempt():
+    client, requests = make_client(
+        {
+            "/robots.txt": FakeHttpResponse(
+                404,
+                headers={"Content-Type": "text/plain"},
+            ),
+            "/start": FakeHttpResponse(302, headers={"Location": "/final"}),
+            "/final": html_response("<p>Done</p>"),
+        }
+    )
+    budget_attempts = []
+
+    def callback():
+        budget_attempts.append("reserved")
+
+    robots = RobotsPolicy(client, request_budget_callback=callback)
+
+    response = client.get(
+        "https://example.test/start",
+        authorize_url=robots.allows,
+        request_budget_callback=callback,
+    )
+
+    assert response.status_code == 200
+    assert [request["path"] for request in requests] == [
+        "/robots.txt",
+        "/start",
+        "/final",
+    ]
+    assert len(budget_attempts) == 3
+
+
+def test_http_budget_reserves_each_resolved_address_attempt():
+    requests = []
+    addresses = ["93.184.216.34", "93.184.216.35"]
+    routes = {"/": html_response("<p>Done</p>")}
+    budget_attempts = []
+
+    def route(host, path):
+        return routes.get(path, FakeHttpResponse(404))
+
+    def connection_factory(host, port, address, connect, read):
+        if address == addresses[0]:
+            raise OSError("simulated connection failure")
+        return FakeConnection(host, port, address, route, requests)
+
+    client = SafeWebsiteHttpClient(
+        connect_timeout=2,
+        read_timeout=3,
+        max_response_bytes=1024,
+        max_decompressed_bytes=2048,
+        max_redirects=2,
+        resolver=lambda host, port: addresses,
+        connection_factory=connection_factory,
+    )
+    response = client.get(
+        "https://example.test/",
+        request_budget_callback=lambda: budget_attempts.append("reserved"),
+    )
+
+    assert response.status_code == 200
+    assert len(budget_attempts) == 2
+    assert client.requests_made == 2
+    assert [request["address"] for request in requests] == [addresses[1]]
 
 
 def test_response_limits_reject_large_compressed_and_decompression_bomb_bodies():
