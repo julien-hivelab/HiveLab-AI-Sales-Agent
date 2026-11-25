@@ -19,6 +19,11 @@ from apps.discovery.bce_csv import (
     _matches_regions,
 )
 from apps.discovery.models import DataSource, EstablishmentUnit, SourceRecord
+from apps.discovery.retention import (
+    BCE_RETENTION_CATEGORIES,
+    get_approved_policy,
+    retention_expiry,
+)
 from apps.discovery.schemas import (
     CandidateCompany,
     CandidateEstablishmentUnit,
@@ -62,6 +67,12 @@ class BceCsvImportService:
             source_date=source_date,
             encoding=encoding,
         )
+        retention_policy = None
+        if not dry_run:
+            retention_policy = get_approved_policy(
+                "bce-csv",
+                BCE_RETENTION_CATEGORIES,
+            )
         run_input = {
             "source_file_id": source.file.source_file_id,
             "source_date": source.file.source_date.isoformat(),
@@ -136,6 +147,7 @@ class BceCsvImportService:
                         run=run,
                         report=report,
                         source=source,
+                        retention_policy=retention_policy,
                         dry_run=dry_run,
                     )
                     batch = []
@@ -148,6 +160,7 @@ class BceCsvImportService:
                     run=run,
                     report=report,
                     source=source,
+                    retention_policy=retention_policy,
                     dry_run=dry_run,
                 )
             report["resume_after_data_row"] = max(checkpoint, source.rows_read)
@@ -223,6 +236,7 @@ class BceCsvImportService:
         run: AgentRun,
         report: dict[str, Any],
         source: BceCsvCompanySource,
+        retention_policy,
         dry_run: bool,
     ) -> int:
         batch_checkpoint = max(entry.last_data_row for entry in batch)
@@ -238,7 +252,7 @@ class BceCsvImportService:
                 candidate = entry.candidate
                 if candidate is None:
                     continue
-                company, created, changed = _upsert_company(candidate)
+                company, created, changed, company_before = _upsert_company(candidate)
                 report["created"] += int(created)
                 report["updated"] += int(not created and changed)
                 report["unchanged"] += int(not created and not changed)
@@ -252,6 +266,14 @@ class BceCsvImportService:
                     candidate=candidate,
                     company=company,
                     entry=entry,
+                    company_created=created,
+                    company_before=company_before,
+                    unit_provenance=units[3],
+                    retention_expires_at=retention_expiry(
+                        retention_policy,
+                        BCE_RETENTION_CATEGORIES,
+                        start=source.file.retrieved_at,
+                    ),
                 ):
                     report["duplicate_source_records"] += 1
 
@@ -309,7 +331,7 @@ def _get_data_source(source: BceCsvCompanySource) -> DataSource:
 
 def _upsert_company(
     candidate: CandidateCompany,
-) -> tuple[Company, bool, bool]:
+) -> tuple[Company, bool, bool, dict[str, Any] | None]:
     attributes: dict[str, Any] = {}
     if candidate.address:
         attributes["address"] = candidate.address
@@ -323,14 +345,28 @@ def _upsert_company(
         attributes["nace_codes"] = candidate.nace_codes
 
     existing = CompanyService.find_existing_company(candidate.enterprise_number)
+    previous_values = _company_snapshot(existing) if existing is not None else None
     if existing is not None and not _company_differs(existing, candidate):
-        return existing, False, False
+        return existing, False, False, previous_values
     company, created = CompanyService.create_or_update_company_with_status(
         name=candidate.name,
         enterprise_number=candidate.enterprise_number,
         **attributes,
     )
-    return company, created, not created
+    return company, created, not created, previous_values
+
+
+def _company_snapshot(company: Company) -> dict[str, Any]:
+    fields = (
+        "name",
+        "enterprise_number",
+        "address",
+        "postal_code",
+        "region",
+        "is_active",
+        "nace_codes",
+    )
+    return {field: getattr(company, field) for field in fields}
 
 
 def _company_differs(company: Company, candidate: CandidateCompany) -> bool:
@@ -354,16 +390,18 @@ def _company_differs(company: Company, candidate: CandidateCompany) -> bool:
 def _upsert_units(
     company: Company,
     candidate: CandidateCompany,
-) -> tuple[int, int, int]:
+) -> tuple[int, int, int, list[dict[str, Any]]]:
     created = 0
     updated = 0
     unchanged = 0
+    provenance = []
     for candidate_unit in candidate.establishment_units:
         if candidate_unit.region not in TARGET_REGIONS:
             continue
         previous = EstablishmentUnit.objects.filter(
             establishment_number=candidate_unit.establishment_number
         ).first()
+        previous_values = _unit_snapshot(previous) if previous is not None else None
         unit, unit_created = upsert_establishment_unit(company, candidate_unit)
         if unit_created:
             created += 1
@@ -371,7 +409,30 @@ def _upsert_units(
             updated += 1
         else:
             unchanged += 1
-    return created, updated, unchanged
+        provenance.append(
+            {
+                "establishment_number": unit.establishment_number,
+                "created": unit_created,
+                "before": previous_values,
+                "after": _unit_snapshot(unit),
+            }
+        )
+    return created, updated, unchanged, provenance
+
+
+def _unit_snapshot(unit: EstablishmentUnit) -> dict[str, Any]:
+    fields = (
+        "company_id",
+        "address",
+        "postal_code",
+        "region",
+        "is_active",
+        "nace_codes",
+    )
+    snapshot = {field: getattr(unit, field) for field in fields}
+    if snapshot["company_id"] is not None:
+        snapshot["company_id"] = str(snapshot["company_id"])
+    return snapshot
 
 
 def _unit_differs(
@@ -397,6 +458,10 @@ def _upsert_source_record(
     candidate: CandidateCompany,
     company: Company,
     entry: BceCsvEntry,
+    company_created: bool,
+    company_before: dict[str, Any] | None,
+    unit_provenance: list[dict[str, Any]],
+    retention_expires_at,
 ) -> bool:
     file = source.file
     metadata = {
@@ -415,6 +480,12 @@ def _upsert_source_record(
         "establishment_numbers": [
             unit.establishment_number for unit in candidate.establishment_units
         ],
+        "retention_provenance": {
+            "company_created": company_created,
+            "company_before": company_before,
+            "company_after": _company_snapshot(company),
+            "units": unit_provenance,
+        },
     }
     external_id = hashlib.sha256(
         (
@@ -422,13 +493,17 @@ def _upsert_source_record(
             f"{candidate.enterprise_number}\0{entry.first_data_row}"
         ).encode()
     ).hexdigest()
-    content_hash = hashlib.sha256(
-        json.dumps(metadata, sort_keys=True, ensure_ascii=False).encode()
-    ).hexdigest()
     existing = SourceRecord.objects.filter(
         source=data_source,
         external_id=external_id,
     ).first()
+    if existing is not None:
+        previous_provenance = existing.metadata.get("retention_provenance")
+        if isinstance(previous_provenance, dict):
+            metadata["retention_provenance"] = previous_provenance
+    content_hash = hashlib.sha256(
+        json.dumps(metadata, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
     SourceRecord.objects.update_or_create(
         source=data_source,
         external_id=external_id,
@@ -438,6 +513,7 @@ def _upsert_source_record(
             "title": f"Local CSV import: {file.source_file_id}",
             "content_hash": content_hash,
             "retrieved_at": file.retrieved_at,
+            "retention_expires_at": retention_expires_at,
             "metadata": metadata,
         },
     )

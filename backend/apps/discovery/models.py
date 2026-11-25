@@ -2,7 +2,7 @@ import uuid
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.core.validators import RegexValidator
+from django.core.validators import MinValueValidator, RegexValidator
 from django.db import models
 
 from apps.audit.models import AgentRun
@@ -44,6 +44,7 @@ class SourceRecord(models.Model):
     title = models.CharField(max_length=500, blank=True)
     content_hash = models.CharField(max_length=128, blank=True)
     retrieved_at = models.DateTimeField()
+    retention_expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
     metadata = models.JSONField(default=dict, blank=True)
 
     class Meta:
@@ -176,6 +177,169 @@ class DiscoveryPilotUsage(models.Model):
 
     def __str__(self) -> str:
         return f"Discovery pilot usage for {self.agent_run_id}"
+
+
+class SourceRetentionPolicy(models.Model):
+    source_key = models.CharField(max_length=100, unique=True)
+    approved = models.BooleanField(default=False)
+    approval_reference = models.CharField(max_length=255, blank=True)
+    approved_at = models.DateTimeField(null=True, blank=True)
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="approved_source_retention_policies",
+    )
+    search_results_retention_days = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
+    result_urls_retention_days = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
+    result_titles_retention_days = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
+    result_excerpts_retention_days = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
+    fingerprints_retention_days = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
+    source_records_retention_days = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
+    page_content_retention_days = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
+    facts_retention_days = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
+    signals_retention_days = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
+    signal_evidence_retention_days = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
+    company_data_retention_days = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
+    technical_metadata_retention_days = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
+    audit_metadata_retention_days = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["source_key"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(source_key__regex=r"^[a-z0-9][a-z0-9_-]*$"),
+                name="retention_source_key_canonical",
+            ),
+            *[
+                models.CheckConstraint(
+                    condition=models.Q(**{f"{field}__isnull": True})
+                    | models.Q(**{f"{field}__gte": 1}),
+                    name=f"ret_policy_{short}_positive",
+                )
+                for field, short in (
+                    ("search_results_retention_days", "search"),
+                    ("result_urls_retention_days", "result_urls"),
+                    ("result_titles_retention_days", "result_titles"),
+                    ("result_excerpts_retention_days", "result_excerpts"),
+                    ("fingerprints_retention_days", "fingerprints"),
+                    ("source_records_retention_days", "records"),
+                    ("page_content_retention_days", "pages"),
+                    ("facts_retention_days", "facts"),
+                    ("signals_retention_days", "signals"),
+                    ("signal_evidence_retention_days", "evidence"),
+                    ("company_data_retention_days", "company"),
+                    ("technical_metadata_retention_days", "technical"),
+                    ("audit_metadata_retention_days", "audit"),
+                )
+            ],
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        self.source_key = self.source_key.strip().casefold()
+        if self.approved and not self.approval_reference.strip():
+            raise ValidationError(
+                {"approval_reference": "Approved policies need a review reference."}
+            )
+        if self.approved and not any(
+            getattr(self, field)
+            for field in (
+                "search_results_retention_days",
+                "result_urls_retention_days",
+                "result_titles_retention_days",
+                "result_excerpts_retention_days",
+                "fingerprints_retention_days",
+                "source_records_retention_days",
+                "page_content_retention_days",
+                "facts_retention_days",
+                "signals_retention_days",
+                "signal_evidence_retention_days",
+                "company_data_retention_days",
+                "technical_metadata_retention_days",
+                "audit_metadata_retention_days",
+            )
+        ):
+            raise ValidationError(
+                "An approved policy must define at least one retention period."
+            )
+
+    def __str__(self) -> str:
+        return self.source_key
+
+
+class RetentionPurgeRun(models.Model):
+    class Status(models.TextChoices):
+        RUNNING = "running", "Running"
+        SUCCEEDED = "succeeded", "Succeeded"
+        FAILED = "failed", "Failed"
+        SKIPPED = "skipped", "Skipped"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    status = models.CharField(max_length=10, choices=Status.choices)
+    dry_run = models.BooleanField(default=True)
+    started_at = models.DateTimeField(auto_now_add=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    counts = models.JSONField(default=dict, blank=True)
+    failure_message = models.CharField(max_length=500, blank=True)
+
+    class Meta:
+        ordering = ["-started_at"]
 
 
 class BraveRequestAttempt(models.Model):

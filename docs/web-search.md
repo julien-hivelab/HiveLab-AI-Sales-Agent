@@ -18,10 +18,10 @@ WEB_SEARCH_PAGE_SIZE=20
 WEB_SEARCH_TIMEOUT_SECONDS=5
 WEB_SEARCH_MAX_RESPONSE_BYTES=1048576
 BRAVE_SEARCH_API_KEY=
-BRAVE_SEARCH_RESULT_RETENTION_DAYS=0
 DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=36
 DISCOVERY_PILOT_MAX_CANDIDATES=30
 DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES=30
+RETENTION_PURGE_BEAT_ENABLED=false
 ```
 
 `WEB_SEARCH_ENABLED` must be explicitly enabled before selecting `brave`.
@@ -70,16 +70,38 @@ Acceptance locks the candidate in a database transaction, reuses a reliable
 existing-company match where available, and otherwise creates a company only
 after an explicit human action. Similar names alone are not merged.
 
-Brave is disabled by default. `BRAVE_SEARCH_RESULT_RETENTION_DAYS=0` prevents
-Brave results from being saved; set a positive value only after confirming the
-account's retention terms. Saved provider candidates carry an expiry and are
-hidden from the review list after that time. Schedule the purge command in line
-with the confirmed retention policy:
+Brave is disabled by default. Persistence is fail-closed unless an approved
+`SourceRetentionPolicy` exists for the provider and every applicable data
+category. Search-result URL, title, excerpt, and fingerprint retention are
+configured separately, as are page content, facts, signals, signal evidence,
+company data, technical metadata, and audit metadata. Approval requires an audit
+reference, approver, timestamp, and a positive retention period per category;
+this repository supplies no assumed permitted duration. Review the provider
+terms before entering any policy.
+Provider candidates carry an expiry and are hidden from the review list after
+that time.
 
 ```powershell
-.\backend\.venv\Scripts\python.exe backend\manage.py purge_expired_discovery_candidates --dry-run
-.\backend\.venv\Scripts\python.exe backend\manage.py purge_expired_discovery_candidates
+.\backend\.venv\Scripts\python.exe backend\manage.py purge_expired_source_data --dry-run
+.\backend\.venv\Scripts\python.exe backend\manage.py purge_expired_source_data --execute
+.\backend\.venv\Scripts\python.exe backend\manage.py preflight_brave_pilot
 ```
+
+The purge previews by default and processes candidates, source records, and
+derived signal evidence in batches. For BCE imports it restores prior values or
+removes BCE-created records only when provenance is complete and unchanged;
+ambiguous or modified data blocks that company's purge for manual review.
+`RetentionPurgeRun` stores counts and failures. A PostgreSQL advisory lock
+prevents concurrent purge workers, and subsequent runs can continue remaining
+work after a partial failure. Celery Beat scheduling is disabled by default;
+set `RETENTION_PURGE_BEAT_ENABLED=true` only after the policy and operational
+review.
+
+`preflight_brave_pilot` performs local configuration and purge-preview checks; it
+does not create a provider client or make network requests. It reports blockers
+for missing credentials, disabled provider, excessive limits, unapproved
+retention, missing authorized crawl domains, incorrect worker queues, or an
+unavailable purge.
 
 Server-side, database-locked per-AgentRun limits cap Brave request attempts at
 36, retained candidates at 30, and enrichment page attempts at 30. A request

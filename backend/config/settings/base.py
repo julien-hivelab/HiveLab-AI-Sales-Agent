@@ -139,20 +139,14 @@ WEB_SEARCH_MAX_RESPONSE_BYTES = int(
     os.environ.get("WEB_SEARCH_MAX_RESPONSE_BYTES", "1048576")
 )
 BRAVE_SEARCH_API_KEY = os.environ.get("BRAVE_SEARCH_API_KEY", "")
-BRAVE_SEARCH_RESULT_RETENTION_DAYS = int(
-    os.environ.get("BRAVE_SEARCH_RESULT_RETENTION_DAYS", "0")
+DISCOVERY_PILOT_MAX_BRAVE_REQUESTS = int(
+    os.environ.get("DISCOVERY_PILOT_MAX_BRAVE_REQUESTS", "36")
 )
-DISCOVERY_PILOT_MAX_BRAVE_REQUESTS = min(
-    36,
-    int(os.environ.get("DISCOVERY_PILOT_MAX_BRAVE_REQUESTS", "36")),
+DISCOVERY_PILOT_MAX_CANDIDATES = int(
+    os.environ.get("DISCOVERY_PILOT_MAX_CANDIDATES", "30")
 )
-DISCOVERY_PILOT_MAX_CANDIDATES = min(
-    30,
-    int(os.environ.get("DISCOVERY_PILOT_MAX_CANDIDATES", "30")),
-)
-DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES = min(
-    30,
-    int(os.environ.get("DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES", "30")),
+DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES = int(
+    os.environ.get("DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES", "30")
 )
 if (
     min(
@@ -163,6 +157,29 @@ if (
     < 1
 ):
     raise RuntimeError("Discovery pilot limits must be positive.")
+if (
+    DISCOVERY_PILOT_MAX_BRAVE_REQUESTS > 36
+    or DISCOVERY_PILOT_MAX_CANDIDATES > 30
+    or DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES > 30
+):
+    raise RuntimeError(
+        "Discovery pilot limits cannot exceed 36 requests, 30 candidates, "
+        "or 30 enrichment pages."
+    )
+DISCOVERY_WORKER_QUEUES = tuple(
+    queue.strip().casefold()
+    for queue in os.environ.get(
+        "DISCOVERY_WORKER_QUEUES",
+        "discovery,research",
+    ).split(",")
+    if queue.strip()
+)
+RETENTION_PURGE_BEAT_ENABLED = (
+    os.environ.get("RETENTION_PURGE_BEAT_ENABLED", "false").casefold() == "true"
+)
+RETENTION_PURGE_BATCH_SIZE = int(os.environ.get("RETENTION_PURGE_BATCH_SIZE", "100"))
+if RETENTION_PURGE_BATCH_SIZE < 1:
+    raise RuntimeError("RETENTION_PURGE_BATCH_SIZE must be positive.")
 WEBSITE_ENRICHMENT_ENABLED = (
     os.environ.get("WEBSITE_ENRICHMENT_ENABLED", "false").lower() == "true"
 )

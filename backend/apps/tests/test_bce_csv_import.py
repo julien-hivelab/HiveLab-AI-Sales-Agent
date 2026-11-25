@@ -5,18 +5,43 @@ from datetime import date
 from io import StringIO
 
 import pytest
+from django.contrib.auth import get_user_model
 from django.core.management import call_command
+from django.utils import timezone
 
 from apps.audit.models import AgentRun
 from apps.campaigns.models import Campaign
 from apps.companies.models import Company
 from apps.discovery.bce_csv import BceCsvCompanySource, BceCsvFormatError
 from apps.discovery.bce_csv_import import BceCsvImportService
-from apps.discovery.models import DataSource, EstablishmentUnit, SourceRecord
+from apps.discovery.models import (
+    DataSource,
+    EstablishmentUnit,
+    SourceRecord,
+    SourceRetentionPolicy,
+)
 from apps.discovery.schemas import CandidateQuery, DiscoveryRegion
 from apps.discovery.services import DiscoveryService
 
 pytestmark = pytest.mark.django_db
+
+
+@pytest.fixture(autouse=True)
+def approved_bce_retention_policy():
+    approver = get_user_model().objects.create_user(username="bce-policy-approver")
+    SourceRetentionPolicy.objects.create(
+        source_key="bce-csv",
+        approved=True,
+        approval_reference="test-only",
+        approved_at=timezone.now(),
+        approved_by=approver,
+        source_records_retention_days=30,
+        fingerprints_retention_days=30,
+        company_data_retention_days=30,
+        technical_metadata_retention_days=30,
+        audit_metadata_retention_days=30,
+    )
+
 
 CSV_COLUMNS = [
     "enterprise_number",

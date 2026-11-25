@@ -88,10 +88,9 @@ class CompanySignal(models.Model):
             ),
             models.CheckConstraint(
                 condition=(
-                    models.Q(evidence_excerpt__gt="")
-                    & models.Q(evidence_hash__gt="")
-                    & models.Q(rule_id__gt="")
-                ),
+                    models.Q(evidence_excerpt__gt="") & models.Q(evidence_hash__gt="")
+                )
+                & models.Q(rule_id__gt=""),
                 name="signal_requires_evidence",
             ),
             models.UniqueConstraint(

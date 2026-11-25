@@ -3,13 +3,15 @@ import json
 from datetime import UTC, datetime
 
 import pytest
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.db import IntegrityError, transaction
+from django.utils import timezone
 
 from apps.campaigns.models import Campaign
 from apps.companies.models import Company
-from apps.discovery.models import DataSource, SourceRecord
+from apps.discovery.models import DataSource, SourceRecord, SourceRetentionPolicy
 from apps.signals.models import CompanySignal
 from apps.signals.services import (
     SignalDetectionService,
@@ -17,6 +19,29 @@ from apps.signals.services import (
 )
 
 pytestmark = pytest.mark.django_db
+
+
+@pytest.fixture(autouse=True)
+def approved_website_retention_policy():
+    approver = get_user_model().objects.create_user(username="website-policy-approver")
+    SourceRetentionPolicy.objects.create(
+        source_key="website",
+        approved=True,
+        approval_reference="test-only",
+        approved_at=timezone.now(),
+        approved_by=approver,
+        source_records_retention_days=30,
+        result_urls_retention_days=30,
+        result_titles_retention_days=30,
+        result_excerpts_retention_days=30,
+        fingerprints_retention_days=30,
+        page_content_retention_days=30,
+        facts_retention_days=30,
+        signals_retention_days=30,
+        signal_evidence_retention_days=30,
+        technical_metadata_retention_days=30,
+        audit_metadata_retention_days=30,
+    )
 
 
 def seed_campaigns() -> dict[str, Campaign]:

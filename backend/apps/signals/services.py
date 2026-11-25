@@ -14,6 +14,11 @@ from pydantic import ValidationError as PydanticValidationError
 from apps.campaigns.models import Campaign
 from apps.companies.models import Company
 from apps.discovery.models import SourceRecord
+from apps.discovery.retention import (
+    SIMULATED_SOURCE_KEYS,
+    get_approved_policy,
+    source_key_for_record,
+)
 from apps.signals.models import CompanySignal
 from apps.signals.schemas import CampaignSignalConfig, CampaignSignalRule
 
@@ -89,6 +94,32 @@ class SignalDetectionService:
                 raise SignalEvidenceError(
                     "A source record belongs to a different company."
                 )
+            expected_source_type = "simulated_website" if simulation else "website"
+            if record.source.source_type != expected_source_type:
+                stats["records_rejected"] += 1
+                continue
+            if (
+                record.retention_expires_at is not None
+                and record.retention_expires_at <= timezone.now()
+            ):
+                stats["records_rejected"] += 1
+                continue
+            if not simulation:
+                source_key = source_key_for_record(record.source.source_type)
+                if source_key not in SIMULATED_SOURCE_KEYS:
+                    try:
+                        get_approved_policy(
+                            source_key,
+                            (
+                                "signals",
+                                "signal_evidence",
+                                "fingerprints",
+                                "technical_metadata",
+                                "audit_metadata",
+                            ),
+                        )
+                    except PermissionError as exc:
+                        raise SignalEvidenceError(str(exc)) from exc
             if not _is_authorized_company_page(
                 record,
                 company,

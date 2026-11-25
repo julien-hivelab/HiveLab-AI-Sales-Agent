@@ -2,10 +2,12 @@ import gzip
 import hashlib
 
 import pytest
+from django.contrib.auth import get_user_model
 from django.test import override_settings
+from django.utils import timezone
 
 from apps.companies.models import Company
-from apps.discovery.models import DataSource, SourceRecord
+from apps.discovery.models import DataSource, SourceRecord, SourceRetentionPolicy
 from apps.discovery.safe_http import (
     RobotsDisallowed,
     RobotsPolicy,
@@ -28,6 +30,29 @@ def allow_test_domains(settings):
     settings.WEBSITE_ENRICHMENT_ALLOWED_DOMAINS = (
         "example.test",
         "hivelab.example.test",
+    )
+
+
+@pytest.fixture(autouse=True)
+def approved_website_retention_policy(db):
+    approver = get_user_model().objects.create_user(username="website-policy-approver")
+    SourceRetentionPolicy.objects.create(
+        source_key="website",
+        approved=True,
+        approval_reference="test-only",
+        approved_at=timezone.now(),
+        approved_by=approver,
+        source_records_retention_days=30,
+        result_urls_retention_days=30,
+        result_titles_retention_days=30,
+        result_excerpts_retention_days=30,
+        fingerprints_retention_days=30,
+        page_content_retention_days=30,
+        facts_retention_days=30,
+        signals_retention_days=30,
+        signal_evidence_retention_days=30,
+        technical_metadata_retention_days=30,
+        audit_metadata_retention_days=30,
     )
 
 

@@ -15,6 +15,12 @@ from django.utils import timezone
 
 from apps.companies.models import Company
 from apps.discovery.models import DataSource, SourceRecord
+from apps.discovery.retention import (
+    WEBSITE_RETENTION_CATEGORIES,
+    SourceRetentionPolicy,
+    get_approved_policy,
+    retention_expiry,
+)
 from apps.discovery.safe_http import (
     HttpPageResponse,
     RobotsDisallowed,
@@ -465,6 +471,12 @@ class CompanyEnrichmentService:
             client is None or not getattr(client, "is_simulated", False)
         ):
             raise ValueError("Simulation requires an explicit simulated HTTP client.")
+        retention_policy = None
+        if not simulation:
+            retention_policy = get_approved_policy(
+                "website",
+                WEBSITE_RETENTION_CATEGORIES,
+            )
         if client is None:
             if not settings.WEBSITE_ENRICHMENT_ENABLED:
                 raise WebsiteFetchError(
@@ -570,6 +582,7 @@ class CompanyEnrichmentService:
                             parsed,
                             page_facts,
                             simulation=simulation,
+                            retention_policy=retention_policy,
                         )
                         self._count_record_status(stats, status)
                     elif dry_run:
@@ -642,6 +655,7 @@ class CompanyEnrichmentService:
                         parsed,
                         page_facts,
                         simulation=simulation,
+                        retention_policy=retention_policy,
                     )
                     self._count_record_status(stats, status)
                 elif dry_run:
@@ -859,12 +873,24 @@ def _persist_page(
     facts: list[EnrichmentFact],
     *,
     simulation: bool = False,
+    retention_policy: SourceRetentionPolicy | None = None,
 ) -> str:
     content_hash = hashlib.sha256(response.body).hexdigest()
     title = _safe_title(page.title, company.name)
     excerpt = " ".join(dict.fromkeys(fact.excerpt for fact in facts))[:1000]
     page_type = _page_type(response.url)
     retrieved_at = timezone.now()
+    retention_expires_at = None
+    if not simulation:
+        if retention_policy is None:
+            raise WebsiteFetchError(
+                "Website persistence requires an approved retention policy."
+            )
+        retention_expires_at = retention_expiry(
+            retention_policy,
+            WEBSITE_RETENTION_CATEGORIES,
+            start=retrieved_at,
+        )
     metadata = {
         "page_type": page_type,
         "crawl_authorization": (
@@ -887,6 +913,7 @@ def _persist_page(
         "title": title,
         "content_hash": content_hash,
         "retrieved_at": retrieved_at,
+        "retention_expires_at": retention_expires_at,
         "metadata": metadata,
     }
     with transaction.atomic():
@@ -906,14 +933,26 @@ def _persist_page(
             all(
                 getattr(existing, field) == value
                 for field, value in defaults.items()
-                if field not in {"retrieved_at", "metadata"}
+                if field
+                not in {
+                    "retrieved_at",
+                    "retention_expires_at",
+                    "metadata",
+                }
             )
             and existing_metadata == next_metadata
         )
         if unchanged:
             existing.retrieved_at = defaults["retrieved_at"]
+            existing.retention_expires_at = defaults["retention_expires_at"]
             existing.metadata = metadata
-            existing.save(update_fields=["retrieved_at", "metadata"])
+            existing.save(
+                update_fields=[
+                    "retrieved_at",
+                    "retention_expires_at",
+                    "metadata",
+                ]
+            )
             return "unchanged"
         for field, value in defaults.items():
             setattr(existing, field, value)
@@ -924,6 +963,7 @@ def _persist_page(
                 "title",
                 "content_hash",
                 "retrieved_at",
+                "retention_expires_at",
                 "metadata",
             ]
         )

@@ -1,6 +1,5 @@
 import hashlib
 import re
-from datetime import timedelta
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from django.conf import settings
@@ -15,6 +14,12 @@ from apps.companies.enterprise_number import normalize_enterprise_number
 from apps.companies.models import Company
 from apps.companies.services import CompanyService
 from apps.discovery.models import DiscoveryCandidate, DiscoveryPilotUsage
+from apps.discovery.retention import (
+    CANDIDATE_RETENTION_CATEGORIES,
+    SIMULATED_SOURCE_KEYS,
+    get_approved_policy,
+    retention_expiry,
+)
 from apps.discovery.schemas import SearchOrigin, SearchResult
 from apps.discovery.services import normalize_domain, normalize_text
 
@@ -32,7 +37,6 @@ LOCATION_PATTERNS = (
     (re.compile(r"\b(?:brussels|bruxelles|brussel)\b", re.I), "brussels"),
     (re.compile(r"\b(?:flanders|flandre|vlaanderen)\b", re.I), "flanders"),
 )
-SIMULATED_SOURCE_KEYS = frozenset({"simulated", "simulated-web-search"})
 SENSITIVE_QUERY_KEYS = frozenset(
     {
         "accesstoken",
@@ -153,15 +157,12 @@ def _candidate_data(
     source_key = result.provenance.source_key
     expires_at = None
     if source_key not in SIMULATED_SOURCE_KEYS:
-        retention_days = (
-            settings.BRAVE_SEARCH_RESULT_RETENTION_DAYS if source_key == "brave" else 0
+        policy = get_approved_policy(source_key, CANDIDATE_RETENTION_CATEGORIES)
+        expires_at = retention_expiry(
+            policy,
+            CANDIDATE_RETENTION_CATEGORIES,
+            start=result.provenance.retrieved_at,
         )
-        if retention_days < 1:
-            raise CandidateReviewError(
-                f"Result retention is not configured for {source_key}; "
-                "no results were saved."
-            )
-        expires_at = timezone.now() + timedelta(days=retention_days)
 
     text = f"{result.title} {result.excerpt}"
     proposed_number, bce_conflict = _extract_enterprise_number(text)

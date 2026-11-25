@@ -13,6 +13,11 @@ from apps.discovery.providers import (
     WebSearchProvider,
     WebSearchProviderError,
 )
+from apps.discovery.retention import (
+    CANDIDATE_RETENTION_CATEGORIES,
+    SourceRetentionError,
+    get_approved_policy,
+)
 from apps.discovery.schemas import (
     DiscoveryLanguage,
     DiscoveryRegion,
@@ -112,15 +117,6 @@ class WebSearchService:
             raise WebSearchConfigurationError(
                 "A Brave search requires an AgentRun for pilot quota tracking."
             )
-        if (
-            provider is None
-            and settings.WEB_SEARCH_PROVIDER == "brave"
-            and settings.BRAVE_SEARCH_RESULT_RETENTION_DAYS < 1
-        ):
-            raise WebSearchConfigurationError(
-                "Brave result retention must be explicitly configured before search."
-            )
-
         campaigns = {
             campaign.segment: campaign
             for campaign in Campaign.objects.filter(
@@ -168,15 +164,17 @@ class WebSearchService:
                 raise WebSearchConfigurationError(
                     "Brave Search is disabled; set WEB_SEARCH_ENABLED=true explicitly."
                 )
-            if settings.BRAVE_SEARCH_RESULT_RETENTION_DAYS < 1:
-                raise WebSearchConfigurationError(
-                    "Brave result retention must be explicitly configured "
-                    "before search."
-                )
             if agent_run is None:
                 raise WebSearchConfigurationError(
                     "A Brave search requires an AgentRun for pilot quota tracking."
                 )
+            try:
+                get_approved_policy(
+                    "brave",
+                    CANDIDATE_RETENTION_CATEGORIES,
+                )
+            except SourceRetentionError as exc:
+                raise WebSearchConfigurationError(str(exc)) from exc
             if not isinstance(provider_instance, BudgetedBraveSearchProvider):
                 provider_instance = BudgetedBraveSearchProvider(
                     provider_instance,

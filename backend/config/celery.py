@@ -1,6 +1,7 @@
 import os
 
 from celery import Celery, Task
+from celery.schedules import crontab
 from kombu import Queue
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings.development")
@@ -44,5 +45,14 @@ app.conf.update(
     timezone="Europe/Brussels",
     enable_utc=True,
 )
+if os.environ.get("RETENTION_PURGE_BEAT_ENABLED", "false").casefold() == "true":
+    app.conf.beat_schedule = {
+        "purge-expired-source-data-daily": {
+            "task": "apps.discovery.tasks.purge_expired_source_data_task",
+            "schedule": crontab(hour=3, minute=0),
+        }
+    }
+else:
+    app.conf.beat_schedule = {}
 
 app.autodiscover_tasks(lambda: ["apps.discovery", "apps.enrichment", "apps.outreach"])

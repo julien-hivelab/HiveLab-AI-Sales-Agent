@@ -138,10 +138,37 @@ vérifiée.
 La limite pilote côté serveur est de 36 tentatives Brave, 30 candidats retenus et
 30 pages d'enrichissement par AgentRun. Les compteurs persistants empêchent les
 redélivrances et traitements concurrents de dépasser ces plafonds. Brave reste
-désactivé; `BRAVE_SEARCH_RESULT_RETENTION_DAYS=0` interdit la conservation de
-résultats Brave. Ne configurer une durée positive qu'après validation des termes
-du compte. Les candidats expirés sont masqués dans l'Admin; vérifier puis exécuter
-`purge_expired_discovery_candidates` selon la politique de conservation approuvée.
+désactivé. La conservation est refusée par défaut : une politique
+`SourceRetentionPolicy` doit être créée et approuvée avec une référence d'audit et
+une durée pour chaque catégorie applicable : URL, titre, extrait, empreinte,
+contenu de page, faits, signaux, preuves, données d'entreprise, métadonnées
+techniques et audit. Aucune durée autorisée n'est fournie par défaut; valider
+d'abord les conditions du fournisseur.
+
+La purge est en aperçu par défaut et couvre les candidats, les enregistrements
+source, les signaux/preuves dérivés et, lorsque la provenance permet une
+restauration sûre, les données BCE importées. Les suppressions sont traitées par
+lots, protégées par un verrou PostgreSQL et consignées dans `RetentionPurgeRun`.
+Les cas ambigus (provenance manquante ou données modifiées depuis l'import)
+bloquent la purge concernée plutôt que de supprimer des données incertaines :
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec api python manage.py purge_expired_source_data --dry-run
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec api python manage.py purge_expired_source_data --execute
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec api python manage.py preflight_brave_pilot
+```
+
+Le préflight ne fait aucune requête réseau. Il vérifie la configuration Brave, les
+plafonds, les politiques approuvées, l'allowlist d'enrichissement, l'isolation des
+queues sans `outreach` et un aperçu de purge. La tâche Celery Beat
+`purge_expired_source_data_task` est opt-in (`RETENTION_PURGE_BEAT_ENABLED=false`
+par défaut); n'activer Beat qu'après approbation des politiques et validation
+opérationnelle. Une fois activé dans l'environnement voulu, lancer Beat comme
+processus dédié :
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec -e RETENTION_PURGE_BEAT_ENABLED=true api celery -A config beat --loglevel=INFO
+```
 
 ## Lancer et suivre un AgentRun
 

@@ -11,6 +11,7 @@ from apps.audit.orchestration import (
     store_discovery_result,
 )
 from apps.discovery.providers import SimulatedCompanySource
+from apps.discovery.retention_purge import run_retention_purge
 from apps.discovery.schemas import DiscoveryRegion
 from apps.discovery.services import DiscoveryService
 from config.celery import app
@@ -28,6 +29,21 @@ def health_check_task() -> HealthCheckResult:
         "status": "ok",
         "worker": "celery",
         "checked_at": datetime.now(UTC).isoformat(),
+    }
+
+
+@app.task(name="apps.discovery.tasks.purge_expired_source_data_task")
+def purge_expired_source_data_task() -> dict[str, object]:
+    from django.conf import settings
+
+    run = run_retention_purge(
+        dry_run=False,
+        batch_size=settings.RETENTION_PURGE_BATCH_SIZE,
+    )
+    return {
+        "status": run.status,
+        "run_id": str(run.pk),
+        "counts": run.counts,
     }
 
 

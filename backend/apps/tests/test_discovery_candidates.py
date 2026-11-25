@@ -21,13 +21,11 @@ from apps.discovery.candidates import (
     persist_search_candidates,
     review_candidate,
 )
-from apps.discovery.management.commands.purge_expired_discovery_candidates import (
-    Command as PurgeExpiredCandidatesCommand,
-)
 from apps.discovery.models import (
     BraveRequestAttempt,
     DiscoveryCandidate,
     DiscoveryPilotUsage,
+    SourceRetentionPolicy,
 )
 from apps.discovery.pilot_limits import (
     BudgetedBraveSearchProvider,
@@ -36,6 +34,8 @@ from apps.discovery.pilot_limits import (
     reserve_enrichment_page,
 )
 from apps.discovery.providers import ProviderPage, WebSearchProviderError
+from apps.discovery.retention import SourceRetentionError
+from apps.discovery.retention_purge import run_retention_purge
 from apps.discovery.schemas import (
     DiscoveryLanguage,
     DiscoveryRegion,
@@ -53,6 +53,36 @@ pytestmark = pytest.mark.django_db(transaction=True)
 
 def _seed_campaigns():
     call_command("seed_campaigns", verbosity=0)
+
+
+def _approved_policy(source_key, **periods):
+    approver = get_user_model().objects.create_user(
+        username=f"retention-approver-{source_key}"
+    )
+    fields = {
+        "search_results": "search_results_retention_days",
+        "result_urls": "result_urls_retention_days",
+        "result_titles": "result_titles_retention_days",
+        "result_excerpts": "result_excerpts_retention_days",
+        "fingerprints": "fingerprints_retention_days",
+        "source_records": "source_records_retention_days",
+        "page_content": "page_content_retention_days",
+        "facts": "facts_retention_days",
+        "signals": "signals_retention_days",
+        "signal_evidence": "signal_evidence_retention_days",
+        "company_data": "company_data_retention_days",
+        "technical_metadata": "technical_metadata_retention_days",
+        "audit_metadata": "audit_metadata_retention_days",
+    }
+    values = {fields[category]: days for category, days in periods.items()}
+    return SourceRetentionPolicy.objects.create(
+        source_key=source_key,
+        approved=True,
+        approval_reference="test-only policy fixture",
+        approved_at=timezone.now(),
+        approved_by=approver,
+        **values,
+    )
 
 
 def _run() -> AgentRun:
@@ -506,9 +536,18 @@ def test_web_search_service_requires_run_and_enforces_brave_tracking():
     provider = _FakeBraveProvider()
     with override_settings(
         WEB_SEARCH_ENABLED=True,
-        BRAVE_SEARCH_RESULT_RETENTION_DAYS=2,
         DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=1,
     ):
+        _approved_policy(
+            "brave",
+            search_results=2,
+            result_urls=2,
+            result_titles=2,
+            result_excerpts=2,
+            fingerprints=2,
+            technical_metadata=2,
+            audit_metadata=2,
+        )
         with pytest.raises(WebSearchConfigurationError, match="AgentRun"):
             WebSearchService().search(
                 campaign_segments=["odoo"],
@@ -553,7 +592,7 @@ def test_candidate_cap_stops_new_persistence_explicitly():
     assert DiscoveryPilotUsage.objects.get(agent_run=run).candidates_retained == 2
 
 
-def test_brave_candidate_requires_explicit_retention_period():
+def test_brave_candidate_requires_approved_retention_policy():
     _seed_campaigns()
     run = _run()
     result = _result()
@@ -562,9 +601,8 @@ def test_brave_candidate_requires_explicit_retention_period():
             "provenance": result.provenance.model_copy(update={"source_key": "brave"})
         }
     )
-    with override_settings(BRAVE_SEARCH_RESULT_RETENTION_DAYS=0):
-        with pytest.raises(CandidateReviewError, match="retention is not configured"):
-            persist_search_candidates(agent_run=run, results=(result,))
+    with pytest.raises(SourceRetentionError, match="No approved retention policy"):
+        persist_search_candidates(agent_run=run, results=(result,))
     assert not DiscoveryCandidate.objects.exists()
     assert settings.WEB_SEARCH_ENABLED is False
 
@@ -581,16 +619,26 @@ def test_expired_provider_candidates_are_purgeable_without_deleting_simulated_da
         }
     )
     simulated_result = _result(url="https://simulated.example.test/story")
-    with override_settings(BRAVE_SEARCH_RESULT_RETENTION_DAYS=2):
-        persist_search_candidates(agent_run=run, results=(brave_result,))
+    _approved_policy(
+        "brave",
+        search_results=2,
+        result_urls=2,
+        result_titles=2,
+        result_excerpts=2,
+        fingerprints=2,
+        technical_metadata=2,
+        audit_metadata=2,
+    )
+    persist_search_candidates(agent_run=run, results=(brave_result,))
     persist_search_candidates(agent_run=run, results=(simulated_result,))
     DiscoveryCandidate.objects.filter(source_key="brave").update(
         retention_expires_at=timezone.now()
     )
 
-    PurgeExpiredCandidatesCommand().handle(dry_run=True)
+    preview = run_retention_purge(dry_run=True)
+    assert preview.counts["candidates"] == 1
     assert DiscoveryCandidate.objects.count() == 2
-    PurgeExpiredCandidatesCommand().handle(dry_run=False)
+    run_retention_purge(dry_run=False)
     assert list(DiscoveryCandidate.objects.values_list("source_key", flat=True)) == [
         "simulated-web-search"
     ]

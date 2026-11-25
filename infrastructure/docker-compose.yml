@@ -58,12 +58,13 @@ services:
     build:
       context: ..
       dockerfile: infrastructure/Dockerfile.backend
-    command: celery -A config worker --loglevel=INFO --queues=discovery,research --concurrency=2
+    command: sh -c 'celery -A config worker --loglevel=INFO --queues="$${DISCOVERY_WORKER_QUEUES}" --concurrency=2'
     env_file:
       - ../.env
     environment:
       DB_ENGINE: postgresql
       POSTGRES_HOST: postgres
+      DISCOVERY_WORKER_QUEUES: discovery,research
     depends_on:
       postgres:
         condition: service_healthy

@@ -32,6 +32,11 @@ from apps.discovery.pilot_limits import (
     reserve_enrichment_page,
 )
 from apps.discovery.providers import SimulatedWebSearchProvider
+from apps.discovery.retention import (
+    CANDIDATE_RETENTION_CATEGORIES,
+    SourceRetentionError,
+    get_approved_policy,
+)
 from apps.discovery.schemas import DiscoveryRegion
 from apps.discovery.web_search import WebSearchService, create_web_search_provider
 from apps.discovery.website_enrichment import (
@@ -65,13 +70,17 @@ def search_campaigns_task(self: OrchestrationTask, run_id: str) -> dict[str, obj
             "provider_name",
             type(provider).__name__,
         )
-        if provider_name == "brave" and settings.BRAVE_SEARCH_RESULT_RETENTION_DAYS < 1:
-            close = getattr(provider, "close", None)
-            if callable(close):
-                close()
-            raise PermanentTaskError(
-                "Brave result retention must be explicitly configured before search."
-            )
+        if provider_name == "brave":
+            try:
+                get_approved_policy(
+                    "brave",
+                    CANDIDATE_RETENTION_CATEGORIES,
+                )
+            except SourceRetentionError as exc:
+                close = getattr(provider, "close", None)
+                if callable(close):
+                    close()
+                raise PermanentTaskError(str(exc)) from exc
         try:
             request_limit = None
             query_limit = None
