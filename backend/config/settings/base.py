@@ -218,11 +218,31 @@ if RETENTION_PURGE_BATCH_SIZE < 1:
 WEBSITE_ENRICHMENT_ENABLED = (
     os.environ.get("WEBSITE_ENRICHMENT_ENABLED", "false").lower() == "true"
 )
+DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED = (
+    os.environ.get("DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED", "false").lower() == "true"
+)
 WEBSITE_ENRICHMENT_ALLOWED_DOMAINS = tuple(
     domain.strip().casefold().rstrip(".")
     for domain in os.environ.get("WEBSITE_ENRICHMENT_ALLOWED_DOMAINS", "").split(",")
     if domain.strip()
 )
+WEBSITE_TERMS_APPROVAL_REFERENCES = {}
+for _approval in os.environ.get("WEBSITE_TERMS_APPROVAL_REFERENCES", "").split(","):
+    if not _approval.strip():
+        continue
+    if "=" not in _approval:
+        raise RuntimeError(
+            "WEBSITE_TERMS_APPROVAL_REFERENCES entries must use domain=reference."
+        )
+    _domain, _reference = _approval.split("=", 1)
+    if not _domain.strip() or not _reference.strip():
+        raise RuntimeError(
+            "WEBSITE_TERMS_APPROVAL_REFERENCES entries need a domain and reference."
+        )
+    normalized_domain = _domain.strip().casefold().rstrip(".")
+    if normalized_domain.startswith("www."):
+        normalized_domain = normalized_domain[4:]
+    WEBSITE_TERMS_APPROVAL_REFERENCES[normalized_domain] = _reference.strip()
 WEBSITE_ENRICHMENT_CONNECT_TIMEOUT = float(
     os.environ.get("WEBSITE_ENRICHMENT_CONNECT_TIMEOUT", "3")
 )

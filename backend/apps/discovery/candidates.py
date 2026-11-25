@@ -66,8 +66,18 @@ def persist_search_candidates(
     agent_run: AgentRun,
     results: tuple[SearchResult, ...],
 ) -> dict[str, int]:
-    if any(result.provenance.source_key == "brave" for result in results):
-        require_brave_storage_approval()
+    external_results = [
+        result
+        for result in results
+        if result.provenance.source_key not in SIMULATED_SOURCE_KEYS
+    ]
+    if external_results:
+        if any(result.provenance.source_key == "brave" for result in external_results):
+            require_brave_storage_approval()
+        raise CandidateReviewError(
+            "Search-provider results cannot be persisted; inspect the original "
+            "website page and retain only authorized source evidence."
+        )
 
     created_count = 0
     duplicate_count = 0

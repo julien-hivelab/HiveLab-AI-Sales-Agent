@@ -107,7 +107,7 @@ def brave_pilot_preflight() -> dict[str, object]:
         "brave",
         CANDIDATE_RETENTION_CATEGORIES,
     )
-    if settings.WEBSITE_ENRICHMENT_ENABLED:
+    if settings.DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED:
         _add_policy_check(
             add,
             "Website retention",
@@ -115,31 +115,66 @@ def brave_pilot_preflight() -> dict[str, object]:
             WEBSITE_RETENTION_CATEGORIES,
         )
     else:
-        add("Website retention", True, "not applicable; enrichment is disabled")
-    domains_configured = not settings.WEBSITE_ENRICHMENT_ENABLED or bool(
+        add(
+            "Website retention",
+            False,
+            (
+                "direct original-page fetch is disabled; website retention "
+                "approval is required"
+            ),
+        )
+    add(
+        "Direct original-page fetch",
+        settings.DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED,
+        (
+            "enabled for one discovered page at a time"
+            if settings.DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED
+            else "disabled; enable only after source approvals"
+        ),
+    )
+    domains_configured = settings.DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED and bool(
         settings.WEBSITE_ENRICHMENT_ALLOWED_DOMAINS
     )
     add(
         "Website domain allowlist",
         domains_configured,
         (
-            "not required; website enrichment is disabled"
-            if not settings.WEBSITE_ENRICHMENT_ENABLED
+            f"{len(settings.WEBSITE_ENRICHMENT_ALLOWED_DOMAINS)} authorized domain(s)"
+            if domains_configured
+            else "direct page fetching requires an explicit domain allowlist"
+        ),
+    )
+    approved_domains = set()
+    for domain in settings.WEBSITE_ENRICHMENT_ALLOWED_DOMAINS:
+        normalized_domain = domain.casefold().rstrip(".")
+        if normalized_domain.startswith("www."):
+            normalized_domain = normalized_domain[4:]
+        approved_domains.add(normalized_domain)
+    missing_terms_approvals = sorted(
+        domain
+        for domain in approved_domains
+        if not settings.WEBSITE_TERMS_APPROVAL_REFERENCES.get(domain)
+    )
+    add(
+        "Website terms approval",
+        domains_configured and not missing_terms_approvals,
+        (
+            "documented approval reference exists for each allow-listed domain"
+            if domains_configured and not missing_terms_approvals
             else (
-                f"{len(settings.WEBSITE_ENRICHMENT_ALLOWED_DOMAINS)} "
-                "authorized domain(s)"
-                if domains_configured
-                else "website enrichment is enabled but no domains are allow-listed"
+                "missing approval reference for: " + ", ".join(missing_terms_approvals)
+                if missing_terms_approvals
+                else "no allow-listed domains to verify"
             )
         ),
     )
     add(
-        "Automatic crawl",
+        "Automatic link crawling",
         not settings.WEBSITE_ENRICHMENT_ENABLED,
         (
             "disabled for calibration"
             if not settings.WEBSITE_ENRICHMENT_ENABLED
-            else "must be disabled for calibration"
+            else "must be disabled; discovery only fetches the exact original URL"
         ),
     )
 

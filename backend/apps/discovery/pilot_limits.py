@@ -133,6 +133,44 @@ def reserve_enrichment_page(agent_run: AgentRun) -> None:
         usage.save(update_fields=["enrichment_pages_attempted", "updated_at"])
 
 
+def reserve_search_request(agent_run: AgentRun, *, limit: int) -> None:
+    with transaction.atomic():
+        DiscoveryPilotUsage.objects.get_or_create(agent_run=agent_run)
+        usage = DiscoveryPilotUsage.objects.select_for_update().get(agent_run=agent_run)
+        if usage.request_attempts >= limit:
+            raise PilotLimitReached(
+                f"Search request limit reached ({limit}); further requests stopped."
+            )
+        usage.request_attempts += 1
+        usage.save(update_fields=["request_attempts", "updated_at"])
+
+
+class BudgetedSearchProvider:
+    def __init__(
+        self,
+        provider: SearchProvider,
+        agent_run: AgentRun,
+        *,
+        max_requests: int,
+    ) -> None:
+        self._provider = provider
+        self._agent_run = agent_run
+        self._max_requests = max_requests
+        self.provider_name = provider.provider_name
+
+    def search(
+        self,
+        queries: list[SearchQuery],
+        *,
+        limit: int,
+        cursor: str | None = None,
+    ) -> ProviderPage[SearchResult]:
+        if len(queries) != 1:
+            raise ValueError("Budgeted search accepts exactly one query.")
+        reserve_search_request(self._agent_run, limit=self._max_requests)
+        return self._provider.search(queries, limit=limit, cursor=cursor)
+
+
 class BudgetedBraveSearchProvider:
     def __init__(self, provider: SearchProvider, agent_run: AgentRun) -> None:
         self._provider = provider

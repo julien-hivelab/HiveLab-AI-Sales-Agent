@@ -557,6 +557,7 @@ def test_preflight_reports_blockers_then_passes_without_provider_calls(
             "audit_metadata_retention_days": 2,
         },
     )
+    _website_policy()
     monkeypatch.setattr(
         "apps.discovery.web_search.WebSearchService.search",
         lambda *args, **kwargs: pytest.fail("Preflight attempted web search"),
@@ -582,7 +583,11 @@ def test_preflight_reports_blockers_then_passes_without_provider_calls(
         BRAVE_SEARCH_PRICE_PER_1000_USD=Decimal("5"),
         BRAVE_PILOT_MAX_BUDGET_USD=Decimal("0.03"),
         WEBSITE_ENRICHMENT_ENABLED=False,
-        WEBSITE_ENRICHMENT_ALLOWED_DOMAINS=(),
+        DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED=True,
+        WEBSITE_ENRICHMENT_ALLOWED_DOMAINS=("retailer.example.test",),
+        WEBSITE_TERMS_APPROVAL_REFERENCES={
+            "retailer.example.test": "test-only terms reference"
+        },
         DISCOVERY_WORKER_QUEUES=("discovery", "research"),
     ):
         ready = brave_pilot_preflight()

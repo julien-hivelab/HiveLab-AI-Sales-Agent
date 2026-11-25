@@ -811,35 +811,14 @@ def test_brave_pilot_limits_six_requests_one_page_each_and_fifteen_candidates():
             page_size=100,
             agent_run=run,
         )
-        counts = persist_search_candidates(agent_run=run, results=report.results)
-        next_run = _run()
-        candidate_result = _result(
-            url="https://another-buyer.example.test/news",
-            title="Another Fictional Buyer | Odoo",
-            retrieved_at=timezone.now(),
-        )
-        next_candidate = candidate_result.model_copy(
-            update={
-                "provenance": candidate_result.provenance.model_copy(
-                    update={"source_key": "brave"}
-                )
-            }
-        )
-        next_counts = persist_search_candidates(
-            agent_run=next_run,
-            results=(next_candidate,),
-        )
-
     assert provider.calls == 6
     assert report.stats["requests"] == 6
     assert report.stats["raw_results"] == 120
     assert report.stats["pagination_disabled"] is True
-    assert counts == {"created": 15, "duplicates": 0, "limit_reached": 1}
-    assert next_counts == {"created": 0, "duplicates": 0, "limit_reached": 1}
     budget = BravePilotBudget.objects.get()
     assert budget.request_attempts == 6
-    assert budget.candidates_retained == 15
-    assert DiscoveryCandidate.objects.count() == 15
+    assert budget.candidates_retained == 0
+    assert DiscoveryCandidate.objects.count() == 0
     assert Company.objects.count() == 0
     assert not CompanySignal.objects.filter(
         verification_status=CompanySignal.VerificationStatus.VERIFIED
@@ -896,29 +875,13 @@ def test_brave_candidate_requires_contractual_storage_approval_even_with_policy(
 def test_expired_provider_candidates_are_purgeable_without_deleting_simulated_data():
     _seed_campaigns()
     run = _run()
-    brave_result = _result(url="https://brave.example.test/story")
-    brave_result = brave_result.model_copy(
-        update={
-            "provenance": brave_result.provenance.model_copy(
-                update={"source_key": "brave"}
-            )
-        }
+    expired_result = _result(url="https://simulated.example.test/expired")
+    retained_result = _result(url="https://simulated.example.test/retained")
+    persist_search_candidates(
+        agent_run=run,
+        results=(expired_result, retained_result),
     )
-    simulated_result = _result(url="https://simulated.example.test/story")
-    _approved_policy(
-        "brave",
-        search_results=2,
-        result_urls=2,
-        result_titles=2,
-        result_excerpts=2,
-        fingerprints=2,
-        technical_metadata=2,
-        audit_metadata=2,
-    )
-    with override_settings(**_brave_settings()):
-        persist_search_candidates(agent_run=run, results=(brave_result,))
-    persist_search_candidates(agent_run=run, results=(simulated_result,))
-    DiscoveryCandidate.objects.filter(source_key="brave").update(
+    DiscoveryCandidate.objects.filter(source_url=expired_result.url).update(
         retention_expires_at=timezone.now()
     )
 
@@ -926,8 +889,8 @@ def test_expired_provider_candidates_are_purgeable_without_deleting_simulated_da
     assert preview.counts["candidates"] == 1
     assert DiscoveryCandidate.objects.count() == 2
     run_retention_purge(dry_run=False)
-    assert list(DiscoveryCandidate.objects.values_list("source_key", flat=True)) == [
-        "simulated-web-search"
+    assert list(DiscoveryCandidate.objects.values_list("source_url", flat=True)) == [
+        "https://simulated.example.test/retained"
     ]
 
 

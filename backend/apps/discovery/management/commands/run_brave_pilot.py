@@ -1,9 +1,8 @@
 from django.core.management.base import BaseCommand, CommandError
-from django.db import transaction
 from django.utils import timezone
 
 from apps.audit.models import AgentRun
-from apps.discovery.candidates import persist_search_candidates
+from apps.discovery.discovery_pipeline import DiscoveryPipelineService
 from apps.discovery.pilot_preflight import brave_pilot_preflight
 from apps.discovery.pilot_queries import (
     BRAVE_PILOT_MAX_QUERIES,
@@ -13,7 +12,7 @@ from apps.discovery.pilot_queries import (
     BRAVE_PILOT_QUERY_PLAN,
 )
 from apps.discovery.schemas import DiscoveryRegion
-from apps.discovery.web_search import WebSearchService, create_web_search_provider
+from apps.discovery.web_search import create_web_search_provider
 
 CAMPAIGNS = ["odoo", "retail", "industry"]
 REGIONS = [DiscoveryRegion.WALLONIA, DiscoveryRegion.BRUSSELS]
@@ -70,30 +69,22 @@ class Command(BaseCommand):
         report = None
         try:
             provider = create_web_search_provider()
-            report = WebSearchService().search(
-                campaign_segments=CAMPAIGNS,
+            report = DiscoveryPipelineService().run(
+                agent_run=run,
+                campaigns=CAMPAIGNS,
                 regions=REGIONS,
                 provider=provider,
                 query_plan=list(BRAVE_PILOT_QUERY_PLAN),
-                max_queries=BRAVE_PILOT_MAX_QUERIES,
-                max_requests=BRAVE_PILOT_MAX_REQUESTS,
-                max_results=BRAVE_PILOT_MAX_RESULTS,
-                page_size=BRAVE_PILOT_PAGE_SIZE,
-                agent_run=run,
             )
-            run.result_data = {"search_stats": report.stats}
+            run.result_data = {
+                "pipeline_stats": report.stats,
+                "pipeline_errors": list(report.errors),
+            }
             run.save(update_fields=["result_data"])
-            if report.stats["errors"]:
+            if report.errors:
                 raise RuntimeError(
-                    "A search request failed; partial results were not persisted."
+                    "One or more pipeline steps failed; partial candidates may exist."
                 )
-
-            with transaction.atomic():
-                candidate_counts = persist_search_candidates(
-                    agent_run=run,
-                    results=report.results,
-                )
-            run.result_data["candidate_counts"] = candidate_counts
             run.status = AgentRun.Status.COMPLETED
             run.finished_at = timezone.now()
             run.save(update_fields=["result_data", "status", "finished_at"])
@@ -116,14 +107,16 @@ class Command(BaseCommand):
             reached_caps.append("request cap reached")
         if report.stats["result_limit_reached"]:
             reached_caps.append("raw-result cap reached")
-        if candidate_counts["limit_reached"]:
+        if report.stats["candidate_limit_reached"]:
             reached_caps.append("candidate cap reached")
+        if report.stats.get("page_limit_reached"):
+            reached_caps.append("original-page cap reached")
         cap_message = (
             f"; stopped at {' and '.join(reached_caps)}" if reached_caps else ""
         )
         self.stdout.write(
             f"Completed Brave pilot AgentRun {run.pk}: "
-            f"{report.stats['requests']} request(s), "
+            f"{report.stats['search_requests']} request(s), "
             f"{report.stats['raw_results']} raw result(s), "
-            f"{candidate_counts['created']} candidate(s){cap_message}."
+            f"{report.stats['candidates_created']} candidate(s){cap_message}."
         )

@@ -16,11 +16,20 @@ class DiscoveryCandidateAdmin(admin.ModelAdmin):
         "proposed_name",
         "campaign",
         "review_status",
+        "relevance_status",
         "source_domain",
+        "opportunity_type",
         "matched_company",
         "discovered_at",
     )
-    list_filter = ("campaign", "review_status", "source_key", "region")
+    list_filter = (
+        "campaign",
+        "review_status",
+        "relevance_status",
+        "source_key",
+        "region",
+        "opportunity_type",
+    )
     search_fields = (
         "proposed_name",
         "title",
@@ -36,8 +45,14 @@ class DiscoveryCandidateAdmin(admin.ModelAdmin):
         "source_external_id",
         "source_url",
         "source_domain",
+        "source_record",
         "title",
         "excerpt",
+        "opportunity_type",
+        "observed_fact",
+        "expressed_need",
+        "commercial_hypothesis",
+        "published_at",
         "query",
         "region",
         "language",
@@ -54,6 +69,7 @@ class DiscoveryCandidateAdmin(admin.ModelAdmin):
         "updated_at",
     )
     fields = readonly_fields + (
+        "relevance_status",
         "proposed_name",
         "proposed_enterprise_number",
         "proposed_location",

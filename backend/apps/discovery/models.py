@@ -66,6 +66,12 @@ class DiscoveryCandidate(models.Model):
         REJECTED = "rejected", "Rejected"
         AMBIGUOUS = "ambiguous", "Ambiguous"
 
+    class RelevanceStatus(models.TextChoices):
+        UNREVIEWED = "unreviewed", "Unreviewed"
+        RELEVANT = "relevant", "Relevant"
+        NOT_RELEVANT = "not_relevant", "Not relevant"
+        NEEDS_REVIEW = "needs_review", "Needs review"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     agent_run = models.ForeignKey(
         AgentRun,
@@ -83,13 +89,25 @@ class DiscoveryCandidate(models.Model):
     source_external_id = models.CharField(max_length=255, blank=True)
     source_url = models.URLField(max_length=1000)
     source_domain = models.CharField(max_length=253, blank=True, db_index=True)
+    source_record = models.ForeignKey(
+        SourceRecord,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="discovery_candidates",
+    )
     title = models.CharField(max_length=500)
     excerpt = models.TextField(blank=True)
+    opportunity_type = models.CharField(max_length=50, blank=True, db_index=True)
+    observed_fact = models.TextField(blank=True)
+    expressed_need = models.TextField(blank=True)
+    commercial_hypothesis = models.TextField(blank=True)
+    published_at = models.DateTimeField(null=True, blank=True)
     proposed_name = models.CharField(max_length=255, blank=True)
     proposed_enterprise_number = models.CharField(max_length=10, blank=True)
     proposed_location = models.CharField(max_length=100, blank=True)
     proposed_company_domain = models.CharField(max_length=253, blank=True)
-    query = models.CharField(max_length=500)
+    query = models.CharField(max_length=500, blank=True)
     region = models.CharField(max_length=20, blank=True)
     language = models.CharField(max_length=5, blank=True)
     discovered_at = models.DateTimeField()
@@ -98,6 +116,12 @@ class DiscoveryCandidate(models.Model):
         max_length=12,
         choices=ReviewStatus.choices,
         default=ReviewStatus.PENDING,
+        db_index=True,
+    )
+    relevance_status = models.CharField(
+        max_length=16,
+        choices=RelevanceStatus.choices,
+        default=RelevanceStatus.UNREVIEWED,
         db_index=True,
     )
     matched_company = models.ForeignKey(
@@ -131,6 +155,17 @@ class DiscoveryCandidate(models.Model):
                 name="candidate_valid_review_status",
             ),
             models.CheckConstraint(
+                condition=models.Q(
+                    relevance_status__in=[
+                        "unreviewed",
+                        "relevant",
+                        "not_relevant",
+                        "needs_review",
+                    ]
+                ),
+                name="candidate_valid_relevance_status",
+            ),
+            models.CheckConstraint(
                 condition=models.Q(proposed_enterprise_number="")
                 | models.Q(proposed_enterprise_number__regex=r"^[0-9]{10}$"),
                 name="candidate_bce_canonical",
@@ -139,6 +174,15 @@ class DiscoveryCandidate(models.Model):
                 condition=~models.Q(review_status="accepted")
                 | models.Q(matched_company__isnull=False),
                 name="accepted_candidate_has_company",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(source_record__isnull=True)
+                | (
+                    ~models.Q(source_key__in=["brave", "simulated-web-search"])
+                    & models.Q(opportunity_type__gt="")
+                    & models.Q(observed_fact__gt="")
+                ),
+                name="page_candidate_requires_original_evidence",
             ),
         ]
         indexes = [
@@ -153,6 +197,19 @@ class DiscoveryCandidate(models.Model):
 
     def clean(self) -> None:
         super().clean()
+        if self.source_record_id:
+            if self.source_url != self.source_record.url:
+                raise ValidationError(
+                    {"source_url": "Candidate URL must match its original source."}
+                )
+            if (
+                self.matched_company_id
+                and self.source_record.company_id
+                and self.matched_company_id != self.source_record.company_id
+            ):
+                raise ValidationError(
+                    {"source_record": "The original source belongs to another company."}
+                )
         if self.proposed_enterprise_number:
             try:
                 self.proposed_enterprise_number = normalize_enterprise_number(

@@ -5,6 +5,7 @@ import unicodedata
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from email.message import Message
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
@@ -171,6 +172,21 @@ FACT_TERM_GROUPS = {
     "recruitment": RECRUITMENT_TERMS,
     "operations": OPERATIONS_TERMS,
     "location": LOCATION_TERMS,
+    "business_event": (
+        "new store",
+        "opening a store",
+        "store opening",
+        "new location",
+        "ouverture de magasin",
+        "nouveau magasin",
+        "ouverture d'un magasin",
+        "nieuwe winkel",
+        "winkelopening",
+        "nieuwe vestiging",
+        "new warehouse",
+        "nouvel entrepôt",
+        "nieuw magazijn",
+    ),
 }
 SAFE_STARTER_WORDS = {
     "a",
@@ -260,6 +276,61 @@ class ParsedWebsitePage:
     text: str
     links: tuple[str, ...]
     published_at: str | None
+    site_name: str = ""
+
+
+@dataclass(frozen=True)
+class DiscoveredPageInspection:
+    url: str
+    title: str
+    site_name: str
+    description: str
+    page_text: str
+    published_at: str | None
+    retrieved_at: datetime
+    content_hash: str
+    facts: tuple[EnrichmentFact, ...]
+    redirect_count: int
+
+
+class SimulatedDiscoveredWebsiteClient:
+    is_simulated = True
+    user_agent = "HiveLabDiscoverySimulation/1.0"
+
+    def __init__(self) -> None:
+        self.requests_made = 0
+
+    def get(self, url, *, authorize_url=None) -> HttpPageResponse:
+        self.requests_made += 1
+        if urlsplit(url).path.casefold() == "/robots.txt":
+            return HttpPageResponse(
+                url=url,
+                status_code=404,
+                headers={"content-type": "text/plain"},
+                body=b"",
+            )
+        if not _domain_key(url).endswith(".example.test"):
+            raise WebsiteFetchError("Simulation is limited to .example.test domains.")
+        if authorize_url is not None and not authorize_url(url):
+            raise RobotsDisallowed("robots.txt disallows this URL.")
+
+        body = (
+            b"<!doctype html><html><head><title>Demo Company</title>"
+            b'<meta property="og:site_name" content="Demo Company">'
+            b'<meta name="article:published_time" content="2026-01-01">'
+            b"</head><body><main>"
+            b"<p>We are opening a new store next month in Wallonia.</p>"
+            b"<p>We are hiring an Odoo developer in Wallonia.</p>"
+            b"<p>We are implementing an RFID tracking system in our "
+            b"warehouse in Wallonia.</p>"
+            b"</main></body></html>"
+        )
+        return HttpPageResponse(
+            url=url,
+            status_code=200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            body=body,
+        )
 
 
 class SimulatedWebsiteClient:
@@ -330,6 +401,34 @@ class _VisibleTextParser(HTMLParser):
         "button",
         "template",
     }
+    _block_tags = {
+        "article",
+        "blockquote",
+        "br",
+        "dd",
+        "div",
+        "dl",
+        "dt",
+        "figcaption",
+        "figure",
+        "footer",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "li",
+        "main",
+        "ol",
+        "p",
+        "section",
+        "td",
+        "th",
+        "tr",
+        "ul",
+    }
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -357,6 +456,8 @@ class _VisibleTextParser(HTMLParser):
             self._hidden_root = tag
             self._hidden_depth += 1
             return
+        if tag in self._block_tags:
+            self.text_parts.append("\n")
         if tag == "title":
             self._in_title = True
         elif tag == "meta":
@@ -397,6 +498,8 @@ class _VisibleTextParser(HTMLParser):
                 )
                 del self._ignored_stack[last_index:]
             return
+        if tag in self._block_tags:
+            self.text_parts.append("\n")
         if tag == "title":
             self._in_title = False
 
@@ -431,7 +534,7 @@ def parse_website_page(response: HttpPageResponse) -> ParsedWebsitePage:
         parser.metadata.get("description", "")
         or parser.metadata.get("og:description", "")
     )
-    text = _clean_text(" ".join(parser.text_parts))
+    text = _clean_page_text(" ".join(parser.text_parts))
     links = []
     for href in parser.links:
         absolute = urljoin(response.url, href)
@@ -453,7 +556,109 @@ def parse_website_page(response: HttpPageResponse) -> ParsedWebsitePage:
             or parser.metadata.get("publish-date")
             or parser.metadata.get("date")
         ),
+        site_name=_clean_text(parser.metadata.get("og:site_name", ""))[:255],
     )
+
+
+class DiscoveredPageEnrichment:
+    def inspect(
+        self,
+        url: str,
+        *,
+        client: SafeWebsiteHttpClient | None = None,
+        simulation: bool = False,
+        page_budget_callback: Callable[[], None] | None = None,
+    ) -> DiscoveredPageInspection:
+        if not simulation:
+            if not settings.DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED:
+                raise WebsiteFetchError(
+                    "Original-page discovery is disabled; enable it explicitly."
+                )
+            get_approved_policy(
+                "website",
+                WEBSITE_RETENTION_CATEGORIES,
+            )
+
+        try:
+            normalized_url = _normalize_link(url, url)
+        except ValueError as exc:
+            raise WebsiteFetchError("Discovered URL is not safe to fetch.") from exc
+        domain = _domain_key(normalized_url)
+
+        if simulation:
+            if not domain.endswith(".example.test"):
+                raise WebsiteFetchError(
+                    "Simulated page inspection is limited to .example.test domains."
+                )
+            if client is None:
+                client = SimulatedDiscoveredWebsiteClient()
+            if not getattr(client, "is_simulated", False):
+                raise ValueError("Simulation requires a simulated HTTP client.")
+        else:
+            allowed_domains = {
+                _normalize_domain(value)
+                for value in settings.WEBSITE_ENRICHMENT_ALLOWED_DOMAINS
+            }
+            if domain not in allowed_domains:
+                raise WebsiteFetchError(
+                    "Website domain is not explicitly allow-listed."
+                )
+            if not settings.WEBSITE_TERMS_APPROVAL_REFERENCES.get(domain):
+                raise WebsiteFetchError(
+                    "Website terms approval is not configured for this domain."
+                )
+            if client is None:
+                client = SafeWebsiteHttpClient(
+                    connect_timeout=settings.WEBSITE_ENRICHMENT_CONNECT_TIMEOUT,
+                    read_timeout=settings.WEBSITE_ENRICHMENT_READ_TIMEOUT,
+                    max_response_bytes=settings.WEBSITE_ENRICHMENT_MAX_RESPONSE_BYTES,
+                    max_decompressed_bytes=(
+                        settings.WEBSITE_ENRICHMENT_MAX_DECOMPRESSED_BYTES
+                    ),
+                    max_redirects=settings.WEBSITE_ENRICHMENT_MAX_REDIRECTS,
+                    user_agent=settings.WEBSITE_ENRICHMENT_USER_AGENT,
+                )
+
+        if page_budget_callback is not None:
+            page_budget_callback()
+
+        robots = RobotsPolicy(client)
+        response = client.get(normalized_url, authorize_url=robots.allows)
+        if response.status_code != 200:
+            raise WebsiteFetchError(
+                f"Original page returned HTTP {response.status_code}.",
+                status_code=response.status_code,
+                retry_after=response.headers.get("retry-after"),
+            )
+        content_type = response.headers.get("content-type", "").casefold()
+        if (
+            "text/html" not in content_type
+            and "application/xhtml+xml" not in content_type
+        ):
+            raise WebsiteFetchError("Original page is not HTML.")
+
+        page = parse_website_page(response)
+        company_name = page.site_name or _company_name_from_title(page.title)
+        facts = tuple(
+            extract_website_facts(
+                page,
+                response.url,
+                company_name=company_name,
+            )
+        )
+        redirect_count = response.redirects
+        return DiscoveredPageInspection(
+            url=response.url,
+            title=page.title,
+            site_name=page.site_name,
+            description=page.description,
+            page_text=page.text,
+            published_at=page.published_at,
+            retrieved_at=timezone.now(),
+            content_hash=hashlib.sha256(response.body).hexdigest(),
+            facts=facts,
+            redirect_count=redirect_count,
+        )
 
 
 class CompanyEnrichmentService:
@@ -559,7 +764,7 @@ class CompanyEnrichmentService:
                 )
                 continue
             if data_source is None and not dry_run:
-                data_source = _get_website_data_source(simulation=simulation)
+                data_source = get_website_data_source(simulation=simulation)
 
             pending = deque([start_url])
             visited: set[str] = set()
@@ -729,6 +934,21 @@ def extract_company_facts(
     page: ParsedWebsitePage,
     source_url: str,
 ) -> list[EnrichmentFact]:
+    return extract_website_facts(
+        page,
+        source_url,
+        company_name=company.name,
+        company_id=str(company.pk),
+    )
+
+
+def extract_website_facts(
+    page: ParsedWebsitePage,
+    source_url: str,
+    *,
+    company_name: str = "",
+    company_id: str = "",
+) -> list[EnrichmentFact]:
     facts: list[EnrichmentFact] = []
     combined_text = "\n".join(
         text for text in (page.title, page.description, page.text) if text
@@ -741,19 +961,19 @@ def extract_company_facts(
     seen: set[tuple[str, str]] = set()
 
     for sentence in sentences:
-        if not _safe_factual_sentence(sentence, company.name):
+        if not _safe_factual_sentence(sentence, company_name):
             continue
         if (
-            company.name
-            and _contains_term(page.title, company.name)
-            and _contains_term(sentence, company.name)
+            company_name
+            and _contains_term(page.title, company_name)
+            and _contains_term(sentence, company_name)
         ):
             _add_fact(
                 facts,
                 seen,
-                company,
+                company_id,
                 "company_name",
-                company.name,
+                company_name,
                 source_url,
                 sentence,
             )
@@ -763,7 +983,7 @@ def extract_company_facts(
                     _add_fact(
                         facts,
                         seen,
-                        company,
+                        company_id,
                         category,
                         term,
                         source_url,
@@ -777,7 +997,7 @@ def extract_company_facts(
 def _add_fact(
     facts: list[EnrichmentFact],
     seen: set[tuple[str, str]],
-    company: Company,
+    company_id: str,
     category: str,
     value: str,
     source_url: str,
@@ -789,7 +1009,7 @@ def _add_fact(
     seen.add(key)
     facts.append(
         EnrichmentFact(
-            company_id=str(company.pk),
+            company_id=company_id,
             category=category,
             value=value,
             source_url=source_url,
@@ -842,7 +1062,7 @@ def _contains_term(text: str, term: str) -> bool:
     )
 
 
-def _get_website_data_source(*, simulation: bool = False) -> DataSource:
+def get_website_data_source(*, simulation: bool = False) -> DataSource:
     name = SIMULATED_WEBSITE_SOURCE_NAME if simulation else WEBSITE_SOURCE_NAME
     source_type = SIMULATED_WEBSITE_SOURCE_TYPE if simulation else WEBSITE_SOURCE_TYPE
     license_info = (
@@ -978,6 +1198,27 @@ def _safe_title(title: str, company_name: str) -> str:
 
 def _clean_text(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).split())
+
+
+def _clean_page_text(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value)
+    return "\n".join(
+        cleaned
+        for line in normalized.splitlines()
+        if (cleaned := " ".join(line.split()))
+    )
+
+
+def _company_name_from_title(title: str) -> str:
+    parts = re.split(r"\s+[|—–-]\s+", title.strip(), maxsplit=1)
+    name = parts[0].strip(" -|—–")
+    if (
+        not name
+        or len(name) > 255
+        or name.casefold() in {"home", "search", "news", "blog", "company"}
+    ):
+        return ""
+    return name
 
 
 def _normalize_link(url: str, base_url: str) -> str:

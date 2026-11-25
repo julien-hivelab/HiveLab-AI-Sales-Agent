@@ -91,6 +91,7 @@ class WebSearchService:
         max_requests: int | None = None,
         max_results: int | None = None,
         page_size: int | None = None,
+        pagination_enabled: bool | None = None,
         query_plan: list[SearchQuery] | None = None,
         agent_run: AgentRun | None = None,
     ) -> WebSearchReport:
@@ -109,6 +110,11 @@ class WebSearchService:
             settings.WEB_SEARCH_MAX_RESULTS if max_results is None else max_results
         )
         page_size = settings.WEB_SEARCH_PAGE_SIZE if page_size is None else page_size
+        pagination_enabled = (
+            settings.WEB_SEARCH_PAGINATION_ENABLED
+            if pagination_enabled is None
+            else pagination_enabled
+        )
         for name, value in (
             ("max_queries", max_queries),
             ("max_requests", max_requests),
@@ -252,7 +258,7 @@ class WebSearchService:
             "request_limit_reached": False,
             "result_limit_reached": False,
             "pagination_limit_reached": False,
-            "pagination_enabled": settings.WEB_SEARCH_PAGINATION_ENABLED,
+            "pagination_enabled": pagination_enabled,
             "pagination_disabled": False,
             "quota_headers": {},
             "errors": [],
@@ -372,7 +378,7 @@ class WebSearchService:
                             ),
                         )
                         break
-                    if not settings.WEB_SEARCH_PAGINATION_ENABLED:
+                    if not pagination_enabled:
                         stats["pagination_disabled"] = True
                         break
                     visited_cursors.add(next_cursor)
