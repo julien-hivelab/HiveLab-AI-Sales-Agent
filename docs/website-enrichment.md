@@ -5,15 +5,16 @@ approved S2-P06 access and retention rules. A BCE-declared website is a candidat
 domain, not proof of ownership or authorization. Real access remains disabled
 unless the domain, terms, retention policy, and pilot authorization pass preflight.
 
-Website enrichment is opt-in. `WEBSITE_ENRICHMENT_ENABLED` and
-`DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED` default to `false`; the explicit domain
-allowlist defaults to empty. Discovery may admit a BCE-declared domain only when
+Website enrichment is opt-in. `WEBSITE_ENRICHMENT_ENABLED`,
+`WEBSITE_RECURSIVE_CRAWL_ENABLED`, and `DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED`
+default to `false`; the explicit domain allowlist defaults to empty. Discovery
+may admit a BCE-declared domain only when
 `WEBSITE_AUTO_DOMAIN_ADMISSION_POLICY_REFERENCE` matches the approved policy and
 one unambiguous active BCE-provenanced company record supplies that domain.
 Each domain still needs an external terms approval reference; a BCE entry or
-internal policy does not grant external reuse rights. The recursive company
-crawler requires explicit allowlisting and is disabled for S2-P06. Tests inject a
-fake connection factory and never contact real websites.
+internal policy does not grant external reuse rights. Recursive link traversal
+is independently disabled for S2-P06. Tests inject a fake connection factory
+and never contact real websites.
 
 ## Fetching and limits
 
@@ -36,8 +37,11 @@ robots file blocks access. This is a technical crawl policy only: it does not
 grant legal authorization or replace review of site terms and reuse rights.
 Authentication, CAPTCHA, and access restrictions are not bypassed.
 
-The general default per-domain page cap is five. The S2-P06 pilot limit is three
-business pages per company and thirty HTTP requests in total, including
+The recursive link crawler is independently controlled by
+`WEBSITE_RECURSIVE_CRAWL_ENABLED`; keep it `false` for S2-P06. Explicitly
+selected pages can still be fetched when enrichment and original-page access
+are separately authorized. The general default per-domain page cap is five.
+The S2-P06 pilot limit is three business pages per company and thirty HTTP requests in total, including
 robots.txt, failed attempts, redirects, and fallback connection attempts to
 validated public DNS addresses. Quota reservations are atomic and shared across
 AgentRuns, so retries do not reset them. The service follows only same-site

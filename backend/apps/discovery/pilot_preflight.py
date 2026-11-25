@@ -175,11 +175,20 @@ def s2p06_website_pilot_preflight() -> dict[str, object]:
         ),
     )
     add(
+        "Website enrichment enabled",
+        settings.WEBSITE_ENRICHMENT_ENABLED,
+        (
+            "enabled for explicitly admitted original pages"
+            if settings.WEBSITE_ENRICHMENT_ENABLED
+            else "disabled pending explicit authorization"
+        ),
+    )
+    add(
         "Recursive website crawler disabled",
-        not settings.WEBSITE_ENRICHMENT_ENABLED,
+        not settings.WEBSITE_RECURSIVE_CRAWL_ENABLED,
         (
             "disabled; only explicitly selected original pages may be fetched"
-            if not settings.WEBSITE_ENRICHMENT_ENABLED
+            if not settings.WEBSITE_RECURSIVE_CRAWL_ENABLED
             else "must be disabled for the S2-P06 pilot"
         ),
     )

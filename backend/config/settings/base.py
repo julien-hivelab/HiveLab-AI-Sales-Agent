@@ -240,6 +240,9 @@ if RETENTION_PURGE_BATCH_SIZE < 1:
 WEBSITE_ENRICHMENT_ENABLED = (
     os.environ.get("WEBSITE_ENRICHMENT_ENABLED", "false").lower() == "true"
 )
+WEBSITE_RECURSIVE_CRAWL_ENABLED = (
+    os.environ.get("WEBSITE_RECURSIVE_CRAWL_ENABLED", "false").lower() == "true"
+)
 DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED = (
     os.environ.get("DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED", "false").lower() == "true"
 )

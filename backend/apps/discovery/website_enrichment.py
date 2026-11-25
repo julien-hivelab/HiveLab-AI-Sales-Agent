@@ -826,11 +826,12 @@ class CompanyEnrichmentService:
                             int(stats["records_would_create"]) + 1
                         )
                     self._append_facts(facts, fact_keys, page_facts)
-                    pending.extend(
-                        link
-                        for link in parsed.links
-                        if _domain_key(link) == domain and link not in visited
-                    )
+                    if settings.WEBSITE_RECURSIVE_CRAWL_ENABLED:
+                        pending.extend(
+                            link
+                            for link in parsed.links
+                            if _domain_key(link) == domain and link not in visited
+                        )
                     continue
 
                 if page_counts[domain] >= page_limit:
@@ -907,15 +908,16 @@ class CompanyEnrichmentService:
                     )
                 self._append_facts(facts, fact_keys, page_facts)
 
-                internal_links = [
-                    link
-                    for link in parsed.links
-                    if _domain_key(link) == domain
-                    and not _is_skipped_path(link)
-                    and link not in visited
-                ]
-                internal_links.sort(key=lambda link: _page_priority(link))
-                pending.extend(internal_links)
+                if settings.WEBSITE_RECURSIVE_CRAWL_ENABLED:
+                    internal_links = [
+                        link
+                        for link in parsed.links
+                        if _domain_key(link) == domain
+                        and not _is_skipped_path(link)
+                        and link not in visited
+                    ]
+                    internal_links.sort(key=lambda link: _page_priority(link))
+                    pending.extend(internal_links)
 
         stats["facts_extracted"] = len(facts)
         stats["robots_requests"] = robots.requests_made

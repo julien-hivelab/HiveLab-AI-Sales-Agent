@@ -32,6 +32,7 @@ PUBLIC_IP = "93.184.216.34"
 @pytest.fixture(autouse=True)
 def allow_test_domains(settings):
     settings.WEBSITE_ENRICHMENT_ENABLED = True
+    settings.WEBSITE_RECURSIVE_CRAWL_ENABLED = True
     settings.WEBSITE_ENRICHMENT_ALLOWED_DOMAINS = (
         "example.test",
         "hivelab.example.test",
@@ -646,10 +647,38 @@ def test_page_limit_deduplicates_links_and_disabled_mode_makes_no_request():
     assert (
         len([request for request in requests if request["path"] != "/robots.txt"]) == 1
     )
-
     with override_settings(WEBSITE_ENRICHMENT_ENABLED=False):
         with pytest.raises(WebsiteFetchError, match="disabled"):
             CompanyEnrichmentService().enrich([company])
+
+
+def test_recursive_crawl_disabled_fetches_only_the_start_page():
+    company = Company.objects.create(
+        name="Example Company",
+        website="https://example.test/",
+    )
+    client, requests = make_client(
+        {
+            "/robots.txt": FakeHttpResponse(404),
+            "/": html_response(
+                "<title>Example Company</title><a href='/news'>News</a>"
+            ),
+            "/news": html_response("<p>New store opening.</p>"),
+        }
+    )
+
+    with override_settings(WEBSITE_RECURSIVE_CRAWL_ENABLED=False):
+        report = CompanyEnrichmentService().enrich(
+            [company],
+            client=client,
+            max_pages_per_domain=3,
+        )
+
+    fetched_paths = [
+        request["path"] for request in requests if request["path"] != "/robots.txt"
+    ]
+    assert fetched_paths == ["/"]
+    assert report.stats["pages_fetched"] == 1
 
 
 def test_unapproved_domain_is_not_requested_or_persisted():
