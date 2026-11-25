@@ -43,6 +43,32 @@ RUN_ID_PATTERN = re.compile(
     r"Queued AgentRun ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\."
 )
 
+DEVELOPMENT_REDIS_DATABASES = {"0", "1"}
+
+
+def _require_isolated_redis_databases(
+    broker_url: str,
+    result_backend: str,
+) -> None:
+    parsed_urls = (urlsplit(broker_url), urlsplit(result_backend))
+    if any(
+        parsed.scheme not in {"redis", "rediss"} or not parsed.hostname
+        for parsed in parsed_urls
+    ):
+        raise ValueError(
+            "Redis integration tests require Redis broker and backend URLs."
+        )
+
+    databases = tuple((parsed.path.strip("/") or "0") for parsed in parsed_urls)
+    if (
+        any(not database.isdecimal() for database in databases)
+        or any(database in DEVELOPMENT_REDIS_DATABASES for database in databases)
+        or databases[0] == databases[1]
+    ):
+        raise ValueError(
+            "Redis integration tests require distinct non-development databases."
+        )
+
 
 @app.task(
     bind=True,
@@ -87,6 +113,13 @@ def orchestration_probe_task(self, run_id: str, mode: str = "success"):
 def redis_celery_worker():
     if os.environ.get("S2_CELERY_INTEGRATION") != "1":
         pytest.skip("Set S2_CELERY_INTEGRATION=1 to run Redis worker tests.")
+    try:
+        _require_isolated_redis_databases(
+            str(app.conf.broker_url),
+            str(app.conf.result_backend),
+        )
+    except ValueError as exc:
+        pytest.fail(str(exc), pytrace=False)
     with start_worker(
         app,
         pool="threads",
@@ -96,6 +129,19 @@ def redis_celery_worker():
         loglevel="WARNING",
     ):
         yield
+
+
+def test_redis_integration_guard_rejects_development_databases():
+    with pytest.raises(ValueError, match="distinct non-development"):
+        _require_isolated_redis_databases(
+            "redis://redis:6379/0",
+            "redis://redis:6379/1",
+        )
+
+    _require_isolated_redis_databases(
+        "redis://redis:6379/14",
+        "redis://redis:6379/15",
+    )
 
 
 def _wait_for_run(run_id: str, timeout: float = 45) -> AgentRun:

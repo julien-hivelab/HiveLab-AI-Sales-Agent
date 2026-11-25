@@ -2,11 +2,10 @@
 
 ## Limites du format
 
-Aucun fichier BCE officiel ni schéma officiel n'a été trouvé dans le workspace.
-Le format accepté par `import_bce_csv` est donc un contrat **local et synthétique**,
-`hivelab-bce-synthetic-v1`; il ne prétend pas décrire un export officiel de la BCE.
-Les fichiers de modifications/delta ne sont pas pris en charge tant que leur format
-et leur sémantique n'ont pas été confirmés.
+Le format accepté par `import_bce_csv` est un contrat **local et synthétique**,
+`hivelab-bce-synthetic-v1`; il ne décrit pas le format officiel BCE. Aucun fichier
+BCE officiel n'est fourni dans le workspace. Ne passez pas les fichiers Open Data
+bruts à cette commande et ne présentez pas un import de fixture comme un import BCE.
 
 Le format est en CSV avec une ligne par entreprise ou par unité d'établissement.
 Les lignes d'une même entreprise doivent être contiguës et répéter ses champs. Une
@@ -78,3 +77,35 @@ d'accès, version NACE, colonnes et règles de région d'un export BCE réel doi
 confirmées avant tout branchement à des données réelles ou usage en marketing direct.
 Les régions d'un export réel ne seront pas déduites des codes postaux tant qu'une
 correspondance officielle documentée ne sera pas validée.
+
+## Source BCE officielle et import réel
+
+La source en masse à utiliser est [BCE Open Data du SPF Economie](https://economie.fgov.be/fr/themes/entreprises/banque-carrefour-des/services-pour-tous/reutilisation-de-donnees/banque-carrefour-des-0),
+et non le Public Search. Le SPF indique que les fichiers complets et les fichiers
+de modifications sont publiés quotidiennement et restent accessibles 31 jours.
+L'accès nécessite une inscription au [portail Open Data](https://kbopub.economie.fgov.be/kbo-open-data/login?lang=fr)
+et l'acceptation préalable des [conditions de licence](https://economie.fgov.be/sites/default/files/Files/Entreprises/BCE/Licence-BCE-Open-Data-Conditions-d-utilisation.pdf).
+L'accès SFTP doit être demandé au SPF à l'adresse indiquée sur sa page Open Data.
+
+Le [Cookbook officiel](https://economie.fgov.be/sites/default/files/Files/Entreprises/BCE/Cookbook-BCE-Open-Data.pdf)
+et le [catalogue des données réutilisables](https://economie.fgov.be/sites/default/files/Files/Entreprises/BCE/Catalogue-des-donnees-reutilisables-BCE-opendata.pdf)
+décrivent les fichiers et champs officiels; le Cookbook documente notamment
+`enterprise.csv` et `establishment.csv`. La licence, clause 2.2, interdit l'usage
+des données à caractère personnel pour le marketing direct et traite notamment
+toutes les données relatives aux entités enregistrées personnes physiques comme
+des données à caractère personnel. La clause 2.8 exige d'indiquer la source et la
+date de mise à jour. Le Public Search, lui, interdit la réutilisation de ses données
+et le téléchargement systématique ou ininterrompu; ne l'utilisez pas pour constituer
+la liste du pilote.
+
+L'adaptateur actuel ne sait pas encore lire les fichiers officiels ni préserver leur
+provenance et leur licence : il écrit explicitement une provenance synthétique et
+des droits non vérifiés. Avant tout import réel, il faut donc ajouter et tester un
+mapping versionné du Cookbook vers le schéma interne, conserver la source, la date
+de publication, l'empreinte du fichier et la référence d'acceptation de licence, et
+exclure les entités enregistrées personnes physiques. Après ce mapping seulement,
+le flux prévu est : télécharger le fichier complet via le portail autorisé, valider
+un échantillon avec le Cookbook, convertir en `hivelab-bce-synthetic-v1`, lancer
+`import_bce_csv --dry-run --limit 10`, vérifier les rejets et la provenance, puis
+autoriser séparément l'import persistant. Les fichiers de modifications ne doivent
+pas être appliqués avant confirmation de leur sémantique et de l'ordre de reprise.

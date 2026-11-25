@@ -304,10 +304,13 @@ Avec PostgreSQL, l'utilisateur doit pouvoir créer une base temporaire de test. 
 configuration PostgreSQL, les tests locaux utilisent SQLite; les tests de
 concurrence et de comportement PostgreSQL doivent être exécutés contre PostgreSQL.
 Les tests Celery/Redis de bout en bout sont activés avec
-`S2_CELERY_INTEGRATION=1` et un broker/result backend Redis accessible. Le test
-isolé de crash worker utilise `S2_CELERY_CRASH_INTEGRATION=1`, le projet Compose,
-un Redis temporaire et un worker de test distinct; il ne doit jamais interrompre
-le worker applicatif.
+`S2_CELERY_INTEGRATION=1` et des bases Redis dédiées, par exemple broker DB `14`
+et result backend DB `15` dans le réseau Compose (`redis://redis:6379/14` et
+`redis://redis:6379/15`). Le fixture refuse les bases de développement `0` et `1`
+avant de démarrer le worker ou d'envoyer une tâche. Ne lancez pas ces tests opt-in
+avec les URL Redis de développement. Le test isolé de crash worker utilise
+`S2_CELERY_CRASH_INTEGRATION=1`, le projet Compose, un Redis temporaire et un worker
+de test distinct; il ne doit jamais interrompre le worker applicatif.
 
 ### Repère de performance S2-10
 
