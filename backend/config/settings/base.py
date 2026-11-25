@@ -1,4 +1,5 @@
 import os
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -134,20 +135,54 @@ WEB_SEARCH_MAX_QUERIES = int(os.environ.get("WEB_SEARCH_MAX_QUERIES", "50"))
 WEB_SEARCH_MAX_REQUESTS = int(os.environ.get("WEB_SEARCH_MAX_REQUESTS", "100"))
 WEB_SEARCH_MAX_RESULTS = int(os.environ.get("WEB_SEARCH_MAX_RESULTS", "1000"))
 WEB_SEARCH_PAGE_SIZE = int(os.environ.get("WEB_SEARCH_PAGE_SIZE", "20"))
+WEB_SEARCH_PAGINATION_ENABLED = (
+    os.environ.get("WEB_SEARCH_PAGINATION_ENABLED", "true").casefold() == "true"
+)
 WEB_SEARCH_TIMEOUT_SECONDS = float(os.environ.get("WEB_SEARCH_TIMEOUT_SECONDS", "5"))
 WEB_SEARCH_MAX_RESPONSE_BYTES = int(
     os.environ.get("WEB_SEARCH_MAX_RESPONSE_BYTES", "1048576")
 )
 BRAVE_SEARCH_API_KEY = os.environ.get("BRAVE_SEARCH_API_KEY", "")
 DISCOVERY_PILOT_MAX_BRAVE_REQUESTS = int(
-    os.environ.get("DISCOVERY_PILOT_MAX_BRAVE_REQUESTS", "36")
+    os.environ.get("DISCOVERY_PILOT_MAX_BRAVE_REQUESTS", "6")
 )
 DISCOVERY_PILOT_MAX_CANDIDATES = int(
-    os.environ.get("DISCOVERY_PILOT_MAX_CANDIDATES", "30")
+    os.environ.get("DISCOVERY_PILOT_MAX_CANDIDATES", "15")
 )
 DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES = int(
     os.environ.get("DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES", "30")
 )
+BRAVE_SEARCH_RESULT_STORAGE_APPROVED = (
+    os.environ.get("BRAVE_SEARCH_RESULT_STORAGE_APPROVED", "false").casefold() == "true"
+)
+BRAVE_SEARCH_RESULT_STORAGE_APPROVAL_REFERENCE = os.environ.get(
+    "BRAVE_SEARCH_RESULT_STORAGE_APPROVAL_REFERENCE", ""
+).strip()
+BRAVE_SEARCH_PRICE_CONFIRMED = (
+    os.environ.get("BRAVE_SEARCH_PRICE_CONFIRMED", "false").casefold() == "true"
+)
+BRAVE_SEARCH_PRICE_REFERENCE = os.environ.get(
+    "BRAVE_SEARCH_PRICE_REFERENCE", ""
+).strip()
+
+
+def _optional_positive_decimal(name: str) -> Decimal | None:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return None
+    try:
+        parsed = Decimal(value)
+    except InvalidOperation as exc:
+        raise RuntimeError(f"{name} must be a positive decimal.") from exc
+    if not parsed.is_finite() or parsed <= 0:
+        raise RuntimeError(f"{name} must be a positive decimal.")
+    return parsed
+
+
+BRAVE_SEARCH_PRICE_PER_1000_USD = _optional_positive_decimal(
+    "BRAVE_SEARCH_PRICE_PER_1000_USD"
+)
+BRAVE_PILOT_MAX_BUDGET_USD = _optional_positive_decimal("BRAVE_PILOT_MAX_BUDGET_USD")
 if (
     min(
         DISCOVERY_PILOT_MAX_BRAVE_REQUESTS,
@@ -158,12 +193,12 @@ if (
 ):
     raise RuntimeError("Discovery pilot limits must be positive.")
 if (
-    DISCOVERY_PILOT_MAX_BRAVE_REQUESTS > 36
-    or DISCOVERY_PILOT_MAX_CANDIDATES > 30
+    DISCOVERY_PILOT_MAX_BRAVE_REQUESTS > 6
+    or DISCOVERY_PILOT_MAX_CANDIDATES > 15
     or DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES > 30
 ):
     raise RuntimeError(
-        "Discovery pilot limits cannot exceed 36 requests, 30 candidates, "
+        "Discovery pilot limits cannot exceed 6 requests, 15 candidates, "
         "or 30 enrichment pages."
     )
 DISCOVERY_WORKER_QUEUES = tuple(

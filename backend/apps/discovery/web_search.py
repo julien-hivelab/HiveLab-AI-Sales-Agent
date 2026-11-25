@@ -8,6 +8,12 @@ from apps.audit.models import AgentRun
 from apps.campaigns.models import Campaign
 from apps.discovery.brave_search import BraveSearchProvider
 from apps.discovery.pilot_limits import BudgetedBraveSearchProvider, PilotLimitReached
+from apps.discovery.pilot_queries import (
+    BRAVE_PILOT_MAX_QUERIES,
+    BRAVE_PILOT_MAX_REQUESTS,
+    BRAVE_PILOT_MAX_RESULTS,
+    BRAVE_PILOT_PAGE_SIZE,
+)
 from apps.discovery.providers import (
     SimulatedWebSearchProvider,
     WebSearchProvider,
@@ -17,6 +23,7 @@ from apps.discovery.retention import (
     CANDIDATE_RETENTION_CATEGORIES,
     SourceRetentionError,
     get_approved_policy,
+    require_brave_storage_approval,
 )
 from apps.discovery.schemas import (
     DiscoveryLanguage,
@@ -84,6 +91,7 @@ class WebSearchService:
         max_requests: int | None = None,
         max_results: int | None = None,
         page_size: int | None = None,
+        query_plan: list[SearchQuery] | None = None,
         agent_run: AgentRun | None = None,
     ) -> WebSearchReport:
         if not campaign_segments:
@@ -109,14 +117,28 @@ class WebSearchService:
         ):
             if value < 1:
                 raise WebSearchConfigurationError(f"{name} must be positive.")
-        if (
-            provider is None
-            and settings.WEB_SEARCH_PROVIDER == "brave"
-            and agent_run is None
-        ):
-            raise WebSearchConfigurationError(
-                "A Brave search requires an AgentRun for pilot quota tracking."
-            )
+        provider_name_hint = (
+            getattr(provider, "provider_name", settings.WEB_SEARCH_PROVIDER)
+            if provider is not None
+            else settings.WEB_SEARCH_PROVIDER
+        )
+        if provider_name_hint == "brave":
+            if not settings.WEB_SEARCH_ENABLED:
+                raise WebSearchConfigurationError(
+                    "Brave Search is disabled; set WEB_SEARCH_ENABLED=true explicitly."
+                )
+            if agent_run is None:
+                raise WebSearchConfigurationError(
+                    "A Brave search requires an AgentRun for pilot quota tracking."
+                )
+            try:
+                require_brave_storage_approval()
+                get_approved_policy(
+                    "brave",
+                    CANDIDATE_RETENTION_CATEGORIES,
+                )
+            except SourceRetentionError as exc:
+                raise WebSearchConfigurationError(str(exc)) from exc
         campaigns = {
             campaign.segment: campaign
             for campaign in Campaign.objects.filter(
@@ -151,7 +173,26 @@ class WebSearchService:
                 query_index.setdefault(query_key, query)
             excluded_keywords[segment] = config.exclude_keywords
 
-        queries = list(query_index.values())
+        if query_plan is None:
+            queries = list(query_index.values())
+        else:
+            queries = []
+            seen_plan_queries = set()
+            for query in query_plan:
+                if query.campaign not in campaigns or query.region not in regions:
+                    raise WebSearchError(
+                        "A planned query references an unselected campaign or region."
+                    )
+                query_key = (
+                    query.campaign,
+                    query.region,
+                    query.language,
+                    query.query,
+                )
+                if query_key in seen_plan_queries:
+                    raise WebSearchError("The query plan contains duplicate entries.")
+                seen_plan_queries.add(query_key)
+                queries.append(query)
         provider_instance = (
             provider if provider is not None else create_web_search_provider()
         )
@@ -160,22 +201,11 @@ class WebSearchService:
             provider_instance, "provider_name", type(provider_instance).__name__
         )
         if provider_name == "brave":
-            if not settings.WEB_SEARCH_ENABLED:
-                raise WebSearchConfigurationError(
-                    "Brave Search is disabled; set WEB_SEARCH_ENABLED=true explicitly."
-                )
-            if agent_run is None:
-                raise WebSearchConfigurationError(
-                    "A Brave search requires an AgentRun for pilot quota tracking."
-                )
-            try:
-                get_approved_policy(
-                    "brave",
-                    CANDIDATE_RETENTION_CATEGORIES,
-                )
-            except SourceRetentionError as exc:
-                raise WebSearchConfigurationError(str(exc)) from exc
             if not isinstance(provider_instance, BudgetedBraveSearchProvider):
+                if agent_run is None:
+                    raise WebSearchConfigurationError(
+                        "A Brave search requires an AgentRun for pilot quota tracking."
+                    )
                 provider_instance = BudgetedBraveSearchProvider(
                     provider_instance,
                     agent_run,
@@ -186,11 +216,24 @@ class WebSearchService:
             )
             max_requests = min(
                 max_requests,
+                settings.WEB_SEARCH_MAX_REQUESTS,
                 settings.DISCOVERY_PILOT_MAX_BRAVE_REQUESTS,
+                BRAVE_PILOT_MAX_REQUESTS,
+            )
+            max_queries = min(
+                max_queries,
+                settings.WEB_SEARCH_MAX_QUERIES,
+                BRAVE_PILOT_MAX_QUERIES,
             )
             max_results = min(
                 max_results,
-                settings.DISCOVERY_PILOT_MAX_CANDIDATES,
+                settings.WEB_SEARCH_MAX_RESULTS,
+                BRAVE_PILOT_MAX_RESULTS,
+            )
+            page_size = min(
+                page_size,
+                settings.WEB_SEARCH_PAGE_SIZE,
+                BRAVE_PILOT_PAGE_SIZE,
             )
         selected_queries = queries[:max_queries]
         stats: dict[str, object] = {
@@ -209,6 +252,8 @@ class WebSearchService:
             "request_limit_reached": False,
             "result_limit_reached": False,
             "pagination_limit_reached": False,
+            "pagination_enabled": settings.WEB_SEARCH_PAGINATION_ENABLED,
+            "pagination_disabled": False,
             "quota_headers": {},
             "errors": [],
         }
@@ -257,6 +302,16 @@ class WebSearchService:
                         raise WebSearchError(
                             "Web search provider returned an invalid page."
                         )
+                    if len(page.items) > request_limit:
+                        self._record_error(
+                            stats,
+                            query,
+                            WebSearchError(
+                                "Web search provider exceeded the requested page size."
+                            ),
+                        )
+                        stop_search = True
+                        break
                     stats["pages"] = int(stats["pages"]) + 1
                     page_metadata = page.metadata
                     quota_headers = stats["quota_headers"]
@@ -316,6 +371,9 @@ class WebSearchService:
                                 "Provider returned a repeated pagination cursor."
                             ),
                         )
+                        break
+                    if not settings.WEB_SEARCH_PAGINATION_ENABLED:
+                        stats["pagination_disabled"] = True
                         break
                     visited_cursors.add(next_cursor)
                     cursor = next_cursor

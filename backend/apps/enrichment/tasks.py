@@ -31,6 +31,7 @@ from apps.discovery.candidates import persist_search_candidates
 from apps.discovery.pilot_limits import (
     reserve_enrichment_page,
 )
+from apps.discovery.pilot_queries import BRAVE_PILOT_MAX_RESULTS
 from apps.discovery.providers import SimulatedWebSearchProvider
 from apps.discovery.retention import (
     CANDIDATE_RETENTION_CATEGORIES,
@@ -84,6 +85,7 @@ def search_campaigns_task(self: OrchestrationTask, run_id: str) -> dict[str, obj
         try:
             request_limit = None
             query_limit = None
+            result_limit = settings.WEB_SEARCH_MAX_RESULTS
             if provider_name == "brave":
                 request_limit = min(
                     settings.WEB_SEARCH_MAX_REQUESTS,
@@ -93,16 +95,14 @@ def search_campaigns_task(self: OrchestrationTask, run_id: str) -> dict[str, obj
                     settings.WEB_SEARCH_MAX_QUERIES,
                     settings.DISCOVERY_PILOT_MAX_BRAVE_REQUESTS,
                 )
+                result_limit = min(result_limit, BRAVE_PILOT_MAX_RESULTS)
             report = WebSearchService().search(
                 campaign_segments=campaigns,
                 regions=regions,
                 provider=provider,
                 max_queries=query_limit,
                 max_requests=request_limit,
-                max_results=min(
-                    settings.WEB_SEARCH_MAX_RESULTS,
-                    settings.DISCOVERY_PILOT_MAX_CANDIDATES,
-                ),
+                max_results=result_limit,
                 agent_run=run,
             )
             candidate_counts = (

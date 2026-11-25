@@ -9,6 +9,7 @@ from django.test import override_settings
 from apps.campaigns.models import Campaign
 from apps.companies.models import Company
 from apps.discovery.brave_search import BraveSearchProvider
+from apps.discovery.pilot_queries import BRAVE_PILOT_QUERY_PLAN
 from apps.discovery.providers import (
     SimulatedWebSearchProvider,
     WebSearchProviderError,
@@ -166,15 +167,16 @@ def test_simulated_provider_paginates_deduplicates_and_marks_results_unverified(
             ]
         }
     )
-    report = WebSearchService().search(
-        campaign_segments=["odoo"],
-        regions=[DiscoveryRegion.WALLONIA],
-        provider=provider,
-        max_queries=1,
-        max_requests=5,
-        max_results=10,
-        page_size=1,
-    )
+    with override_settings(WEB_SEARCH_PAGINATION_ENABLED=True):
+        report = WebSearchService().search(
+            campaign_segments=["odoo"],
+            regions=[DiscoveryRegion.WALLONIA],
+            provider=provider,
+            max_queries=1,
+            max_requests=5,
+            max_results=10,
+            page_size=1,
+        )
 
     assert [str(result.url) for result in report.results] == [
         "https://example.test/a#top",
@@ -189,6 +191,50 @@ def test_simulated_provider_paginates_deduplicates_and_marks_results_unverified(
     assert report.stats["duplicate_urls"] == 1
     assert report.stats["unique_results"] == 2
     assert provider.requests_made == 3
+
+
+def test_brave_pilot_plan_stops_pagination_after_six_twenty_result_pages():
+    seed_campaigns()
+    query_plan = list(BRAVE_PILOT_QUERY_PLAN)
+    results_by_query = {
+        query.query: [
+            make_result(
+                f"https://example.test/{index}",
+                f"Fictional result {index}",
+            )
+            for index in range(query_index * 40, (query_index + 1) * 40)
+        ]
+        for query_index, query in enumerate(query_plan)
+    }
+    provider = SimulatedWebSearchProvider(results_by_query=results_by_query)
+
+    with override_settings(WEB_SEARCH_PAGINATION_ENABLED=False):
+        report = WebSearchService().search(
+            campaign_segments=["odoo", "retail", "industry"],
+            regions=[DiscoveryRegion.WALLONIA, DiscoveryRegion.BRUSSELS],
+            provider=provider,
+            query_plan=query_plan,
+            max_queries=6,
+            max_requests=6,
+            max_results=120,
+            page_size=20,
+        )
+
+    assert len(query_plan) == 6
+    assert {query.campaign for query in query_plan} == {
+        "odoo",
+        "retail",
+        "industry",
+    }
+    assert [query.campaign for query in query_plan].count("odoo") == 2
+    assert [query.campaign for query in query_plan].count("retail") == 2
+    assert [query.campaign for query in query_plan].count("industry") == 2
+    assert report.stats["requests"] == 6
+    assert report.stats["raw_results"] == 120
+    assert report.stats["unique_results"] == 120
+    assert report.stats["pagination_disabled"] is True
+    assert provider.requests_made == 6
+    assert all(result.verified is False for result in report.results)
 
 
 def test_service_applies_query_request_result_limits_and_exclusions():

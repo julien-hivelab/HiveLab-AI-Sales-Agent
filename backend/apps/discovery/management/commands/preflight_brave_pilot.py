@@ -14,6 +14,12 @@ class Command(BaseCommand):
         self.stdout.write(
             f"Approved source policies: {report['source_policies_configured']}"
         )
+        usage = report["pilot_usage"]
+        self.stdout.write(
+            "Pilot budget: "
+            f"{usage['request_attempts']}/{usage['request_limit']} request attempts; "
+            f"{usage['candidates_retained']}/{usage['candidate_limit']} candidates."
+        )
         if not report["ready"]:
             raise CommandError(
                 "Brave pilot preflight is blocked; resolve the listed conditions."

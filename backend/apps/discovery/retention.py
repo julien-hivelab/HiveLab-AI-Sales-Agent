@@ -1,6 +1,7 @@
 from collections.abc import Iterable
 from datetime import timedelta
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 
@@ -66,6 +67,16 @@ SOURCE_RECORD_CATEGORIES = {
 
 class SourceRetentionError(PermissionError):
     pass
+
+
+def require_brave_storage_approval() -> None:
+    if (
+        not settings.BRAVE_SEARCH_RESULT_STORAGE_APPROVED
+        or not settings.BRAVE_SEARCH_RESULT_STORAGE_APPROVAL_REFERENCE
+    ):
+        raise SourceRetentionError(
+            "Brave Search result storage has no explicit contractual approval."
+        )
 
 
 def source_key_for_record(source_type: str) -> str:

@@ -135,15 +135,96 @@ en signaux avec extrait, règle, source et statut de vérification. Une URL vali
 ou un extrait de résultat de recherche ne constitue pas à lui seul une preuve
 vérifiée.
 
-La limite pilote côté serveur est de 36 tentatives Brave, 30 candidats retenus et
-30 pages d'enrichissement par AgentRun. Les compteurs persistants empêchent les
-redélivrances et traitements concurrents de dépasser ces plafonds. Brave reste
-désactivé. La conservation est refusée par défaut : une politique
-`SourceRetentionPolicy` doit être créée et approuvée avec une référence d'audit et
-une durée pour chaque catégorie applicable : URL, titre, extrait, empreinte,
-contenu de page, faits, signaux, preuves, données d'entreprise, métadonnées
-techniques et audit. Aucune durée autorisée n'est fournie par défaut; valider
-d'abord les conditions du fournisseur.
+La calibration Brave préparée est limitée côté serveur à 6 tentatives au total,
+20 résultats par requête, 120 résultats bruts et 15 candidats. La pagination et
+l'enrichissement automatique sont désactivés. Le compteur partagé entre AgentRuns
+réserve chaque tentative avant l'appel; une erreur ou une réponse incertaine
+consomme donc aussi le plafond et le budget. Ces plafonds ne sont pas réinitialisés
+par une redélivrance Celery ou une seconde commande.
+
+Brave reste désactivé dans Compose et aucune autorisation de conservation n'est
+présumée. Une politique `SourceRetentionPolicy` doit être approuvée avec une
+référence et des durées déterminées pour les URL, titres, extraits, empreintes et
+métadonnées concernés. En plus de cette politique, l'activation exige une
+confirmation contractuelle explicite et une référence non secrète dans
+`BRAVE_SEARCH_RESULT_STORAGE_APPROVAL_REFERENCE`. Les valeurs par défaut de ces
+paramètres sont bloquantes.
+
+Le préflight exige aussi une offre sélectionnée, un prix confirmé, une référence de
+tarif et un budget maximal suffisant. Les paramètres
+`BRAVE_SEARCH_PRICE_PER_1000_USD` et `BRAVE_PILOT_MAX_BUDGET_USD` restent vides tant
+que ces informations ne sont pas vérifiées. Le budget serveur réserve
+conservativement le prix unitaire pour toutes les tentatives, y compris les appels
+en erreur.
+
+### Conditions Brave vérifiées le 25 novembre 2026
+
+- Les [conditions d'utilisation de l'API](https://api-dashboard.search.brave.com/terms-of-service)
+  définissent les sorties d'API comme « Search Results » (section 1.10). La
+  section 3(b)(i) interdit de stocker, mettre en cache ou constituer une base de
+  résultats, sauf stockage transitoire nécessaire au fonctionnement de
+  l'application ou disposition contraire d'un bon de commande. La section
+  3(b)(ii) interdit les œuvres dérivées des résultats. Les sections 3(b)(xiv) et
+  13(c) imposent respectivement de cesser l'utilisation et d'effacer les copies à
+  la fin du contrat.
+- La [notice de confidentialité API](https://api-dashboard.search.brave.com/documentation/resources/privacy-notice)
+  indique jusqu'à 90 jours pour les journaux de requêtes Brave, sous réserve
+  d'obligations légales. Cette durée concerne les journaux conservés par Brave;
+  elle n'autorise pas Hive Lab à conserver les URL, titres, extraits, résultats
+  bruts ou données dérivées.
+- Les conditions publiques ne confirment pas un droit de conserver les résultats
+  pour revue humaine/CRM, ni de produire des signaux dérivés à cette fin. Le
+  traitement de prospection B2B n'est pas explicitement clarifié; la section
+  3(b)(xv) interdit notamment l'usage pour l'envoi massif de courriels non
+  sollicités. L'usage reste bloqué jusqu'à clarification écrite adaptée au compte
+  et au bon de commande.
+- La [page tarifaire officielle](https://api-dashboard.search.brave.com/documentation/pricing)
+  affiche un tarif public de 5 USD par 1 000 requêtes pour une offre Search; le
+  plan actif, son applicabilité à ce compte, les crédits, taxes et éventuelles
+  conditions d'entreprise n'ont pas été vérifiés. Le tarif effectif et le coût
+  prévu sont donc **non confirmés**; aucun montant n'est enregistré comme budget
+  approuvé. À titre purement illustratif, six appels facturés à ce tarif public
+  représenteraient 0,03 USD avant crédits et taxes; ce chiffre n'est ni confirmé
+  pour le compte ni utilisable comme budget approuvé.
+- La documentation [Web Search](https://api-dashboard.search.brave.com/documentation/services/web-search)
+  limite `count` à 20 résultats par page et `offset` à 9. `country=BE` et
+  `search_lang` règlent le pays et la langue, pas la Wallonie ou Bruxelles : les
+  termes géographiques des requêtes sont des indications de recherche, pas un
+  filtre de localisation garanti.
+
+Les six requêtes fixes sont préparées dans `pilot_queries.py`, deux par campagne :
+
+| Campagne | Langue / cible de recherche | Requête |
+| --- | --- | --- |
+| Odoo | FR / Wallonie | `Odoo entreprise recrute développeur interne ("Wallonie" OR "Bruxelles") -consultant -intégrateur` |
+| Odoo | NL / Bruxelles | `Odoo vacature interne ontwikkelaar bedrijf (Wallonië OR Brussel) -partner -consultant` |
+| Retail | FR / Wallonie | `annonce entreprise ouverture nouveau magasin enseigne ("Wallonie" OR "Bruxelles") -emploi -immobilier` |
+| Retail | NL / Bruxelles | `retail winkelopening nieuwe vestiging onderneming (Wallonië OR Brussel) (kassasysteem OR POS)` |
+| Industry | FR / Wallonie | `projet RFID traçabilité production usine entreprise ("Wallonie" OR "Bruxelles") -prestataire -consultant` |
+| Industry | EN / Bruxelles | `"manufacturing traceability project" company ("Wallonia" OR "Brussels") RFID -vendor -consultant` |
+
+Après autorisation explicite seulement, confirmer d'abord par écrit les droits de
+conservation et de dérivation, renseigner la politique approuvée, le tarif et le
+budget. Mettre la clé API dans `.env`, puis mettre à jour dans la configuration
+Compose des services API et worker les variables actuellement forcées :
+`WEB_SEARCH_ENABLED=false`, `WEB_SEARCH_PROVIDER=simulated`,
+`BRAVE_SEARCH_RESULT_STORAGE_APPROVED=false`,
+`BRAVE_SEARCH_RESULT_STORAGE_APPROVAL_REFERENCE=""`,
+`BRAVE_SEARCH_PRICE_CONFIRMED=false`, `BRAVE_SEARCH_PRICE_REFERENCE=""`,
+`BRAVE_SEARCH_PRICE_PER_1000_USD=""` et `BRAVE_PILOT_MAX_BUDGET_USD=""`.
+Ne modifier ces valeurs qu'après confirmation documentaire et autorisation
+explicite. Exécuter ensuite :
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml up -d --no-deps api worker
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec api python manage.py preflight_brave_pilot
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec api python manage.py run_brave_pilot --confirm-real
+```
+
+Le préflight doit être entièrement vert. `run_brave_pilot` exécute uniquement le
+plan de six recherches et la persistance des candidats, sans découverte
+d'entreprises, crawl, emails, outreach ni LLM. Cette procédure n'a pas été lancée
+pendant la préparation.
 
 La purge est en aperçu par défaut et couvre les candidats, les enregistrements
 source, les signaux/preuves dérivés et, lorsque la provenance permet une

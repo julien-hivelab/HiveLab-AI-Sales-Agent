@@ -14,10 +14,12 @@ from apps.companies.enterprise_number import normalize_enterprise_number
 from apps.companies.models import Company
 from apps.companies.services import CompanyService
 from apps.discovery.models import DiscoveryCandidate, DiscoveryPilotUsage
+from apps.discovery.pilot_limits import lock_brave_pilot_budget
 from apps.discovery.retention import (
     CANDIDATE_RETENTION_CATEGORIES,
     SIMULATED_SOURCE_KEYS,
     get_approved_policy,
+    require_brave_storage_approval,
     retention_expiry,
 )
 from apps.discovery.schemas import SearchOrigin, SearchResult
@@ -64,6 +66,9 @@ def persist_search_candidates(
     agent_run: AgentRun,
     results: tuple[SearchResult, ...],
 ) -> dict[str, int]:
+    if any(result.provenance.source_key == "brave" for result in results):
+        require_brave_storage_approval()
+
     created_count = 0
     duplicate_count = 0
     limit_reached = False
@@ -88,6 +93,11 @@ def persist_search_candidates(
                 fingerprint=fingerprint,
             )
             with transaction.atomic():
+                pilot_budget = (
+                    lock_brave_pilot_budget()
+                    if result.provenance.source_key == "brave"
+                    else None
+                )
                 DiscoveryPilotUsage.objects.get_or_create(agent_run=agent_run)
                 usage = DiscoveryPilotUsage.objects.select_for_update().get(
                     agent_run=agent_run
@@ -105,7 +115,11 @@ def persist_search_candidates(
                 if existing is not None:
                     duplicate_count += 1
                     continue
-                if usage.candidates_retained >= settings.DISCOVERY_PILOT_MAX_CANDIDATES:
+                candidate_limit = min(settings.DISCOVERY_PILOT_MAX_CANDIDATES, 15)
+                if usage.candidates_retained >= candidate_limit or (
+                    pilot_budget is not None
+                    and pilot_budget.candidates_retained >= candidate_limit
+                ):
                     limit_reached = True
                     break
                 try:
@@ -120,6 +134,11 @@ def persist_search_candidates(
                     raise
                 usage.candidates_retained += 1
                 usage.save(update_fields=["candidates_retained", "updated_at"])
+                if pilot_budget is not None:
+                    pilot_budget.candidates_retained += 1
+                    pilot_budget.save(
+                        update_fields=["candidates_retained", "updated_at"]
+                    )
                 created_count += 1
             if limit_reached:
                 break

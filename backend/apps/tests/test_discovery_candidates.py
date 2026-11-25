@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from decimal import Decimal
 from threading import Barrier
 from unittest.mock import patch
 
@@ -22,6 +23,7 @@ from apps.discovery.candidates import (
     review_candidate,
 )
 from apps.discovery.models import (
+    BravePilotBudget,
     BraveRequestAttempt,
     DiscoveryCandidate,
     DiscoveryPilotUsage,
@@ -33,6 +35,7 @@ from apps.discovery.pilot_limits import (
     reserve_brave_request,
     reserve_enrichment_page,
 )
+from apps.discovery.pilot_queries import BRAVE_PILOT_QUERY_PLAN
 from apps.discovery.providers import ProviderPage, WebSearchProviderError
 from apps.discovery.retention import SourceRetentionError
 from apps.discovery.retention_purge import run_retention_purge
@@ -92,6 +95,19 @@ def _run() -> AgentRun:
         input_data={},
         result_data=new_run_state(["discovery", "web_search"]),
     )
+
+
+def _brave_settings(**overrides):
+    settings = {
+        "WEB_SEARCH_ENABLED": True,
+        "BRAVE_SEARCH_RESULT_STORAGE_APPROVED": True,
+        "BRAVE_SEARCH_RESULT_STORAGE_APPROVAL_REFERENCE": "test-only contract fixture",
+        "BRAVE_SEARCH_PRICE_CONFIRMED": True,
+        "BRAVE_SEARCH_PRICE_REFERENCE": "test-only tariff fixture",
+        "BRAVE_SEARCH_PRICE_PER_1000_USD": Decimal("5"),
+        "BRAVE_PILOT_MAX_BUDGET_USD": Decimal("0.03"),
+    }
+    return settings | overrides
 
 
 def _result(
@@ -436,7 +452,12 @@ def test_brave_request_and_enrichment_page_caps_are_recorded_before_work():
     )
     fake_provider = _FakeBraveProvider()
     budgeted = BudgetedBraveSearchProvider(fake_provider, run)
-    with override_settings(DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=2):
+    with override_settings(
+        **_brave_settings(
+            DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=2,
+            BRAVE_PILOT_MAX_BUDGET_USD=Decimal("0.01"),
+        )
+    ):
         budgeted.search([query], limit=1)
         budgeted.search([query], limit=1)
         with pytest.raises(PilotLimitReached, match="Brave request limit"):
@@ -482,7 +503,12 @@ def test_brave_request_cap_is_atomic_under_concurrency():
         finally:
             connections.close_all()
 
-    with override_settings(DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=3):
+    with override_settings(
+        **_brave_settings(
+            DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=3,
+            BRAVE_PILOT_MAX_BUDGET_USD=Decimal("0.015"),
+        )
+    ):
         with ThreadPoolExecutor(max_workers=8) as executor:
             reservations = list(executor.map(reserve, range(8)))
 
@@ -510,9 +536,10 @@ def test_failed_brave_attempt_is_counted_again_on_retry():
 
     provider = RetryOnceProvider()
     budgeted = BudgetedBraveSearchProvider(provider, run)
-    with pytest.raises(WebSearchProviderError):
+    with override_settings(**_brave_settings()):
+        with pytest.raises(WebSearchProviderError):
+            budgeted.search([query], limit=1)
         budgeted.search([query], limit=1)
-    budgeted.search([query], limit=1)
 
     usage = DiscoveryPilotUsage.objects.get(agent_run=run)
     assert usage.request_attempts == 2
@@ -530,13 +557,108 @@ def test_failed_brave_attempt_is_counted_again_on_retry():
     )
 
 
+def test_brave_budget_counts_uncertain_attempts_before_provider_call():
+    run = _run()
+    query = SearchQuery(
+        campaign="odoo",
+        region=DiscoveryRegion.WALLONIA,
+        language=DiscoveryLanguage.FRENCH,
+        query="ERP Wallonia",
+    )
+    provider = _FakeBraveProvider()
+    budgeted = BudgetedBraveSearchProvider(provider, run)
+
+    with override_settings(
+        **_brave_settings(
+            BRAVE_PILOT_MAX_BUDGET_USD=Decimal("0.005"),
+        )
+    ):
+        budgeted.search([query], limit=1)
+        with pytest.raises(PilotLimitReached, match="budget would be exceeded"):
+            budgeted.search([query], limit=1)
+
+    assert provider.calls == 1
+    assert BravePilotBudget.objects.get().request_attempts == 1
+
+
+def test_brave_budget_cannot_be_changed_after_first_attempt():
+    run = _run()
+    query = SearchQuery(
+        campaign="odoo",
+        region=DiscoveryRegion.WALLONIA,
+        language=DiscoveryLanguage.FRENCH,
+        query="ERP Wallonia",
+    )
+    provider = _FakeBraveProvider()
+    budgeted = BudgetedBraveSearchProvider(provider, run)
+
+    with override_settings(**_brave_settings()):
+        budgeted.search([query], limit=1)
+    with override_settings(
+        **_brave_settings(
+            BRAVE_SEARCH_PRICE_PER_1000_USD=Decimal("4"),
+            BRAVE_PILOT_MAX_BUDGET_USD=Decimal("0.024"),
+            BRAVE_SEARCH_PRICE_REFERENCE="different test tariff",
+        )
+    ):
+        with pytest.raises(PilotLimitReached, match="price or budget changed"):
+            budgeted.search([query], limit=1)
+
+    budget = BravePilotBudget.objects.get()
+    assert provider.calls == 1
+    assert budget.request_attempts == 1
+    assert budget.price_per_1000_usd == Decimal("5")
+    assert budget.price_reference == "test-only tariff fixture"
+
+
+def test_brave_request_cap_is_global_across_agent_runs():
+    if connection.vendor != "postgresql":
+        pytest.skip("Global concurrent quotas are validated on PostgreSQL.")
+    runs = [_run(), _run()]
+    query = SearchQuery(
+        campaign="odoo",
+        region=DiscoveryRegion.WALLONIA,
+        language=DiscoveryLanguage.FRENCH,
+        query="ERP Wallonia",
+    )
+    barrier = Barrier(8)
+
+    def reserve(_):
+        close_old_connections()
+        try:
+            barrier.wait(timeout=5)
+            run = AgentRun.objects.get(pk=runs[_ % len(runs)].pk)
+            reserve_brave_request(agent_run=run, query=query)
+            return True
+        except PilotLimitReached:
+            return False
+        finally:
+            connections.close_all()
+
+    with override_settings(
+        **_brave_settings(
+            DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=2,
+            BRAVE_PILOT_MAX_BUDGET_USD=Decimal("0.01"),
+        )
+    ):
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            reservations = list(executor.map(reserve, range(8)))
+
+    budget = BravePilotBudget.objects.get()
+    assert sum(reservations) == 2
+    assert budget.request_attempts == 2
+    assert BraveRequestAttempt.objects.count() == 2
+
+
 def test_web_search_service_requires_run_and_enforces_brave_tracking():
     _seed_campaigns()
     run = _run()
     provider = _FakeBraveProvider()
     with override_settings(
-        WEB_SEARCH_ENABLED=True,
-        DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=1,
+        **_brave_settings(
+            DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=1,
+            BRAVE_PILOT_MAX_BUDGET_USD=Decimal("0.005"),
+        )
     ):
         _approved_policy(
             "brave",
@@ -573,6 +695,157 @@ def test_web_search_service_requires_run_and_enforces_brave_tracking():
     assert DiscoveryPilotUsage.objects.get(agent_run=run).request_attempts == 1
 
 
+def test_brave_search_requires_contractual_storage_approval_before_provider_call():
+    _seed_campaigns()
+    run = _run()
+    _approved_policy(
+        "brave",
+        search_results=2,
+        result_urls=2,
+        result_titles=2,
+        result_excerpts=2,
+        fingerprints=2,
+        technical_metadata=2,
+        audit_metadata=2,
+    )
+    provider = _FakeBraveProvider()
+
+    with override_settings(
+        **_brave_settings(
+            BRAVE_SEARCH_RESULT_STORAGE_APPROVED=False,
+            BRAVE_SEARCH_RESULT_STORAGE_APPROVAL_REFERENCE="",
+        )
+    ):
+        with pytest.raises(WebSearchConfigurationError, match="contractual approval"):
+            WebSearchService().search(
+                campaign_segments=["odoo"],
+                regions=[DiscoveryRegion.WALLONIA],
+                provider=provider,
+                max_queries=1,
+                agent_run=run,
+            )
+
+    assert provider.calls == 0
+    assert not BravePilotBudget.objects.exists()
+
+
+def test_brave_pilot_limits_six_requests_one_page_each_and_fifteen_candidates():
+    _seed_campaigns()
+    _approved_policy(
+        "brave",
+        search_results=2,
+        result_urls=2,
+        result_titles=2,
+        result_excerpts=2,
+        fingerprints=2,
+        technical_metadata=2,
+        audit_metadata=2,
+    )
+    run = _run()
+
+    class TwentyResultPages:
+        provider_name = "brave"
+
+        def __init__(self):
+            self.calls = 0
+
+        def search(self, queries, *, limit, cursor=None):
+            assert len(queries) == 1
+            assert limit == 20
+            assert cursor is None
+            query = queries[0]
+            start = self.calls * 20
+            self.calls += 1
+            items = []
+            for index in range(start, start + 20):
+                url = f"https://buyer-{index}.example.test/news"
+                provenance = SourceProvenance(
+                    source_key="brave",
+                    external_id=f"brave-{index}",
+                    url=url,
+                    title=f"Fictional Buyer {index} | Odoo migration",
+                    retrieved_at=timezone.now(),
+                    excerpt="Fictional test result.",
+                )
+                items.append(
+                    SearchResult(
+                        title=provenance.title,
+                        url=url,
+                        excerpt=provenance.excerpt,
+                        origins=[
+                            SearchOrigin(
+                                campaign=query.campaign,
+                                region=query.region,
+                                language=query.language,
+                                query=query.query,
+                            )
+                        ],
+                        verified=False,
+                        provenance=provenance,
+                    )
+                )
+            return ProviderPage[SearchResult](
+                items=items,
+                next_cursor="1",
+            )
+
+    provider = TwentyResultPages()
+    overrides = _brave_settings(
+        WEB_SEARCH_MAX_QUERIES=6,
+        WEB_SEARCH_MAX_REQUESTS=6,
+        WEB_SEARCH_MAX_RESULTS=120,
+        WEB_SEARCH_PAGE_SIZE=100,
+        WEB_SEARCH_PAGINATION_ENABLED=False,
+        DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=6,
+        DISCOVERY_PILOT_MAX_CANDIDATES=15,
+    )
+    with override_settings(**overrides):
+        report = WebSearchService().search(
+            campaign_segments=["odoo", "retail", "industry"],
+            regions=[DiscoveryRegion.WALLONIA, DiscoveryRegion.BRUSSELS],
+            provider=provider,
+            query_plan=list(BRAVE_PILOT_QUERY_PLAN),
+            max_queries=50,
+            max_requests=50,
+            max_results=1000,
+            page_size=100,
+            agent_run=run,
+        )
+        counts = persist_search_candidates(agent_run=run, results=report.results)
+        next_run = _run()
+        candidate_result = _result(
+            url="https://another-buyer.example.test/news",
+            title="Another Fictional Buyer | Odoo",
+            retrieved_at=timezone.now(),
+        )
+        next_candidate = candidate_result.model_copy(
+            update={
+                "provenance": candidate_result.provenance.model_copy(
+                    update={"source_key": "brave"}
+                )
+            }
+        )
+        next_counts = persist_search_candidates(
+            agent_run=next_run,
+            results=(next_candidate,),
+        )
+
+    assert provider.calls == 6
+    assert report.stats["requests"] == 6
+    assert report.stats["raw_results"] == 120
+    assert report.stats["pagination_disabled"] is True
+    assert counts == {"created": 15, "duplicates": 0, "limit_reached": 1}
+    assert next_counts == {"created": 0, "duplicates": 0, "limit_reached": 1}
+    budget = BravePilotBudget.objects.get()
+    assert budget.request_attempts == 6
+    assert budget.candidates_retained == 15
+    assert DiscoveryCandidate.objects.count() == 15
+    assert Company.objects.count() == 0
+    assert not CompanySignal.objects.filter(
+        verification_status=CompanySignal.VerificationStatus.VERIFIED
+    ).exists()
+
+
 def test_candidate_cap_stops_new_persistence_explicitly():
     _seed_campaigns()
     run = _run()
@@ -592,16 +865,29 @@ def test_candidate_cap_stops_new_persistence_explicitly():
     assert DiscoveryPilotUsage.objects.get(agent_run=run).candidates_retained == 2
 
 
-def test_brave_candidate_requires_approved_retention_policy():
+def test_brave_candidate_requires_contractual_storage_approval_even_with_policy():
     _seed_campaigns()
     run = _run()
+    _approved_policy(
+        "brave",
+        search_results=2,
+        result_urls=2,
+        result_titles=2,
+        result_excerpts=2,
+        fingerprints=2,
+        technical_metadata=2,
+        audit_metadata=2,
+    )
     result = _result()
     result = result.model_copy(
         update={
             "provenance": result.provenance.model_copy(update={"source_key": "brave"})
         }
     )
-    with pytest.raises(SourceRetentionError, match="No approved retention policy"):
+    with pytest.raises(
+        SourceRetentionError,
+        match="explicit contractual approval",
+    ):
         persist_search_candidates(agent_run=run, results=(result,))
     assert not DiscoveryCandidate.objects.exists()
     assert settings.WEB_SEARCH_ENABLED is False
@@ -629,7 +915,8 @@ def test_expired_provider_candidates_are_purgeable_without_deleting_simulated_da
         technical_metadata=2,
         audit_metadata=2,
     )
-    persist_search_candidates(agent_run=run, results=(brave_result,))
+    with override_settings(**_brave_settings()):
+        persist_search_candidates(agent_run=run, results=(brave_result,))
     persist_search_candidates(agent_run=run, results=(simulated_result,))
     DiscoveryCandidate.objects.filter(source_key="brave").update(
         retention_expires_at=timezone.now()

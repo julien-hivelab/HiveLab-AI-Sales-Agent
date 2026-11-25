@@ -1,10 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from decimal import Decimal
 from threading import Event
+from unittest.mock import patch
 
 import pytest
 from django.contrib.auth import get_user_model
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.db import connections
 from django.utils import timezone
 
@@ -555,22 +557,6 @@ def test_preflight_reports_blockers_then_passes_without_provider_calls(
             "audit_metadata_retention_days": 2,
         },
     )
-    _approved_policy(
-        "website",
-        {
-            "source_records_retention_days": 2,
-            "result_urls_retention_days": 2,
-            "result_titles_retention_days": 2,
-            "result_excerpts_retention_days": 2,
-            "fingerprints_retention_days": 2,
-            "page_content_retention_days": 2,
-            "facts_retention_days": 2,
-            "signals_retention_days": 2,
-            "signal_evidence_retention_days": 2,
-            "technical_metadata_retention_days": 2,
-            "audit_metadata_retention_days": 2,
-        },
-    )
     monkeypatch.setattr(
         "apps.discovery.web_search.WebSearchService.search",
         lambda *args, **kwargs: pytest.fail("Preflight attempted web search"),
@@ -581,13 +567,37 @@ def test_preflight_reports_blockers_then_passes_without_provider_calls(
         WEB_SEARCH_ENABLED=True,
         WEB_SEARCH_PROVIDER="brave",
         BRAVE_SEARCH_API_KEY="fake-test-key",
-        DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=36,
-        DISCOVERY_PILOT_MAX_CANDIDATES=30,
+        WEB_SEARCH_MAX_QUERIES=6,
+        WEB_SEARCH_MAX_REQUESTS=6,
+        WEB_SEARCH_MAX_RESULTS=120,
+        WEB_SEARCH_PAGE_SIZE=20,
+        WEB_SEARCH_PAGINATION_ENABLED=False,
+        DISCOVERY_PILOT_MAX_BRAVE_REQUESTS=6,
+        DISCOVERY_PILOT_MAX_CANDIDATES=15,
         DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES=30,
-        WEBSITE_ENRICHMENT_ENABLED=True,
-        WEBSITE_ENRICHMENT_ALLOWED_DOMAINS=("example.test",),
+        BRAVE_SEARCH_RESULT_STORAGE_APPROVED=True,
+        BRAVE_SEARCH_RESULT_STORAGE_APPROVAL_REFERENCE="test-only contract fixture",
+        BRAVE_SEARCH_PRICE_CONFIRMED=True,
+        BRAVE_SEARCH_PRICE_REFERENCE="test-only tariff fixture",
+        BRAVE_SEARCH_PRICE_PER_1000_USD=Decimal("5"),
+        BRAVE_PILOT_MAX_BUDGET_USD=Decimal("0.03"),
+        WEBSITE_ENRICHMENT_ENABLED=False,
+        WEBSITE_ENRICHMENT_ALLOWED_DOMAINS=(),
         DISCOVERY_WORKER_QUEUES=("discovery", "research"),
     ):
         ready = brave_pilot_preflight()
 
     assert ready["ready"]
+
+
+def test_real_brave_command_requires_confirmation_and_a_passing_preflight():
+    with patch(
+        "apps.discovery.management.commands.run_brave_pilot.create_web_search_provider",
+        side_effect=AssertionError("Brave provider must not be constructed."),
+    ):
+        with pytest.raises(CommandError, match="No requests were made"):
+            call_command("run_brave_pilot")
+        with pytest.raises(CommandError, match="preflight is blocked"):
+            call_command("run_brave_pilot", confirm_real=True)
+
+    assert not AgentRun.objects.filter(workflow_type="brave_search_pilot").exists()

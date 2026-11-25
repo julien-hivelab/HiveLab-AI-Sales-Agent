@@ -179,6 +179,35 @@ class DiscoveryPilotUsage(models.Model):
         return f"Discovery pilot usage for {self.agent_run_id}"
 
 
+class BravePilotBudget(models.Model):
+    class Key(models.TextChoices):
+        INITIAL_CALIBRATION = (
+            "s2-p03-initial-calibration",
+            "S2-P03 initial calibration",
+        )
+
+    key = models.CharField(max_length=50, choices=Key.choices, primary_key=True)
+    request_attempts = models.PositiveIntegerField(default=0)
+    candidates_retained = models.PositiveIntegerField(default=0)
+    price_per_1000_usd = models.DecimalField(
+        max_digits=12,
+        decimal_places=6,
+        null=True,
+        blank=True,
+    )
+    max_budget_usd = models.DecimalField(
+        max_digits=12,
+        decimal_places=6,
+        null=True,
+        blank=True,
+    )
+    price_reference = models.CharField(max_length=255, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self) -> str:
+        return f"Brave pilot budget {self.key}"
+
+
 class SourceRetentionPolicy(models.Model):
     source_key = models.CharField(max_length=100, unique=True)
     approved = models.BooleanField(default=False)
