@@ -334,6 +334,7 @@ class RobotsPolicy:
         self.request_budget_callback = request_budget_callback
         self._policies: dict[tuple[str, int], RobotFileParser | None] = {}
         self.requests_made = 0
+        self.responses: list[dict[str, object]] = []
 
     def allows(self, url: str) -> bool:
         normalized_url = _normalize_https_url(url, upgrade_http=True)
@@ -362,9 +363,23 @@ class RobotsPolicy:
                     request_budget_callback=self.request_budget_callback,
                 )
         except WebsiteFetchError as exc:
+            self.responses.append(
+                {
+                    "url": robots_url,
+                    "http_status": exc.status_code or "fetch_error",
+                    "redirects": 0,
+                }
+            )
             if exc.retryable:
                 raise
             return None
+        self.responses.append(
+            {
+                "url": robots_url,
+                "http_status": response.status_code,
+                "redirects": response.redirects,
+            }
+        )
         if response.status_code == 404:
             return _allow_all_robots(robots_url)
         if response.status_code == 429 or response.status_code >= 500:

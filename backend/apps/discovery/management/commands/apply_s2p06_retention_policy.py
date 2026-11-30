@@ -10,7 +10,7 @@ POLICIES = {
         "source_records_retention_days": 365,
         "page_content_retention_days": 1,
         "facts_retention_days": 365,
-        "signals_retention_days": 183,
+        "signals_retention_days": 180,
         "signal_evidence_retention_days": 365,
         "technical_metadata_retention_days": 30,
         "audit_metadata_retention_days": 30,

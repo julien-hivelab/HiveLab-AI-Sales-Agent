@@ -1,0 +1,37 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --background: 220 25% 97%;
+  --foreground: 222 35% 13%;
+  --card: 0 0% 100%;
+  --muted: 220 20% 95%;
+  --muted-foreground: 220 10% 42%;
+  --border: 220 18% 89%;
+  --primary: 239 70% 58%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 220 20% 95%;
+  --secondary-foreground: 222 35% 13%;
+  --accent: 220 20% 95%;
+  --accent-foreground: 222 35% 13%;
+  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+}
+.dark {
+  --background: 222 30% 9%;
+  --foreground: 220 20% 93%;
+  --card: 222 25% 12%;
+  --muted: 222 20% 17%;
+  --muted-foreground: 220 10% 65%;
+  --border: 220 18% 23%;
+  --primary: 239 85% 72%;
+  --primary-foreground: 222 35% 10%;
+  --secondary: 222 20% 17%;
+  --secondary-foreground: 220 20% 93%;
+  --accent: 222 20% 17%;
+  --accent-foreground: 220 20% 93%;
+  color-scheme: dark;
+}
+body { margin: 0; }
+.eyebrow { @apply text-xs font-semibold tracking-widest text-primary; }
+.section-title { @apply text-base font-semibold; }

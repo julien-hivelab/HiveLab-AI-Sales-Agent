@@ -13,3 +13,7 @@ build/
 dist/
 *.egg-info/
 staticfiles/
+node_modules/
+*.tsbuildinfo
+KboOpenData_0555_2026_11_25_Full.zip
+KboOpenData_*.zip

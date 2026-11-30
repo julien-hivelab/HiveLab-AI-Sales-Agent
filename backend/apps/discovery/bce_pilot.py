@@ -10,9 +10,44 @@ from apps.discovery.schemas import (
     SearchQuery,
 )
 
+_BRUSSELS_POSTAL_CODES = (
+    "1000",
+    "1020",
+    "1030",
+    "1040",
+    "1050",
+    "1060",
+    "1070",
+    "1080",
+    "1081",
+    "1082",
+    "1083",
+    "1090",
+    "1120",
+    "1130",
+    "1140",
+    "1150",
+    "1160",
+    "1170",
+    "1180",
+    "1190",
+    "1200",
+    "1210",
+)
+_WALLONIA_POSTAL_CODE_RANGES = (
+    (1300, 1499),
+    (4000, 4999),
+    (5000, 5680),
+    (6000, 6999),
+    (7000, 7999),
+)
 BCE_PILOT_POSTAL_CODE_REGIONS = {
-    code: DiscoveryRegion.BRUSSELS
-    for code in ("1000", "1020", "1050", "1070", "1090", "1140")
+    **{code: DiscoveryRegion.BRUSSELS for code in _BRUSSELS_POSTAL_CODES},
+    **{
+        f"{code:04d}": DiscoveryRegion.WALLONIA
+        for start, end in _WALLONIA_POSTAL_CODE_RANGES
+        for code in range(start, end + 1)
+    },
 }
 BCE_PILOT_CAMPAIGNS = ("odoo", "retail", "industry")
 

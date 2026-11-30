@@ -22,14 +22,46 @@ class PilotLimitReached(RuntimeError):
     pass
 
 
+S2_P13_BUDGET_KEYS = frozenset(
+    {
+        WebsitePilotBudget.Key.S2_P13_RETAIL,
+        WebsitePilotBudget.Key.S2_P13_WHOLESALE,
+        WebsitePilotBudget.Key.S2_P13_INDUSTRY,
+    }
+)
+
+
+def website_pilot_http_limit(budget_key: str) -> int:
+    if budget_key == WebsitePilotBudget.Key.S2_P18:
+        return 600
+    if budget_key == WebsitePilotBudget.Key.S2_P09 or budget_key in S2_P13_BUDGET_KEYS:
+        return 60
+    return 30
+
+
+def website_pilot_global_limits(budget_key: str) -> tuple[int, int, int]:
+    if budget_key == WebsitePilotBudget.Key.S2_P18:
+        return 100, 300, 150
+    companies = 5 if budget_key == WebsitePilotBudget.Key.S2_P12 else 10
+    pages = 15 if budget_key == WebsitePilotBudget.Key.S2_P12 else 30
+    return (
+        min(settings.DISCOVERY_PILOT_MAX_COMPANIES, companies),
+        min(settings.DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES, pages),
+        min(settings.DISCOVERY_PILOT_MAX_CANDIDATES, 15),
+    )
+
+
 def lock_brave_pilot_budget() -> BravePilotBudget:
     key = BravePilotBudget.Key.INITIAL_CALIBRATION
     BravePilotBudget.objects.get_or_create(key=key)
     return BravePilotBudget.objects.select_for_update().get(key=key)
 
 
-def lock_website_pilot_budget() -> WebsitePilotBudget:
-    key = WebsitePilotBudget.Key.S2_P06
+def lock_website_pilot_budget(
+    key: str = WebsitePilotBudget.Key.S2_P06,
+) -> WebsitePilotBudget:
+    if key not in WebsitePilotBudget.Key.values:
+        raise ValueError(f"Unknown website pilot budget key: {key!r}.")
     WebsitePilotBudget.objects.get_or_create(key=key)
     return WebsitePilotBudget.objects.select_for_update().get(key=key)
 
@@ -133,9 +165,10 @@ def reserve_enrichment_page(
     *,
     company_key: str = "test-company",
     global_pilot: bool = False,
+    budget_key: str = WebsitePilotBudget.Key.S2_P06,
 ) -> None:
     with transaction.atomic():
-        pilot_budget = lock_website_pilot_budget() if global_pilot else None
+        pilot_budget = lock_website_pilot_budget(budget_key) if global_pilot else None
         DiscoveryPilotUsage.objects.get_or_create(agent_run=agent_run)
         usage = DiscoveryPilotUsage.objects.select_for_update().get(agent_run=agent_run)
         limit = settings.DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES
@@ -151,7 +184,7 @@ def reserve_enrichment_page(
                 company_key=company_key,
             ).first()
             if company_usage is None:
-                company_limit = min(settings.DISCOVERY_PILOT_MAX_COMPANIES, 10)
+                company_limit, _, _ = website_pilot_global_limits(budget_key)
                 if pilot_budget.companies_attempted >= company_limit:
                     raise PilotLimitReached(
                         f"Website company limit reached ({company_limit}); "
@@ -176,7 +209,7 @@ def reserve_enrichment_page(
                 raise PilotLimitReached(
                     f"Website page limit reached for company ({company_page_limit})."
                 )
-            pilot_page_limit = min(limit, 30)
+            _, pilot_page_limit, _ = website_pilot_global_limits(budget_key)
             if pilot_budget.pages_attempted >= pilot_page_limit:
                 raise PilotLimitReached(
                     f"Website pilot page limit reached ({pilot_page_limit})."
@@ -199,13 +232,19 @@ def reserve_enrichment_http_request(
     agent_run: AgentRun,
     *,
     global_pilot: bool = False,
+    budget_key: str = WebsitePilotBudget.Key.S2_P06,
 ) -> None:
     with transaction.atomic():
-        pilot_budget = lock_website_pilot_budget() if global_pilot else None
+        pilot_budget = lock_website_pilot_budget(budget_key) if global_pilot else None
         DiscoveryPilotUsage.objects.get_or_create(agent_run=agent_run)
         usage = DiscoveryPilotUsage.objects.select_for_update().get(agent_run=agent_run)
         limit = settings.DISCOVERY_PILOT_MAX_HTTP_REQUESTS
-        pilot_limit = min(limit, 30)
+        profile_limit = website_pilot_http_limit(budget_key)
+        pilot_limit = (
+            profile_limit
+            if budget_key == WebsitePilotBudget.Key.S2_P18
+            else min(limit, profile_limit)
+        )
         if usage.enrichment_http_requests_attempted >= limit or (
             pilot_budget is not None
             and pilot_budget.http_requests_attempted >= pilot_limit

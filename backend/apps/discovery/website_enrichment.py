@@ -102,6 +102,16 @@ PRODUCT_SERVICE_TERMS = (
     "inventory management",
     "gestion de stock",
     "voorraadbeheer",
+    "menuiserie",
+    "jouets",
+    "jeux",
+    "vêtements",
+    "mobilier",
+    "outillage",
+    "matériaux",
+    "fabricant",
+    "grossiste",
+    "distributeur",
 )
 TECHNOLOGY_TERMS = (
     "Odoo",
@@ -147,6 +157,15 @@ OPERATIONS_TERMS = (
     "traçabilité",
     "traceability",
     "traceerbaarheid",
+    "inventory",
+    "stock",
+    "voorraad",
+    "storage",
+    "stockage",
+    "distribution",
+    "livraison",
+    "atelier",
+    "assemblage",
 )
 LOCATION_TERMS = (
     "Wallonia",
@@ -174,6 +193,28 @@ FACT_TERM_GROUPS = {
     "recruitment": RECRUITMENT_TERMS,
     "operations": OPERATIONS_TERMS,
     "location": LOCATION_TERMS,
+    "establishment": (
+        "magasin",
+        "magasins",
+        "point de vente",
+        "boutique",
+        "showroom",
+        "établissement",
+        "winkel",
+    ),
+    "sales_channel": (
+        "vente en ligne",
+        "commander en ligne",
+        "boutique en ligne",
+        "e-commerce",
+        "ecommerce",
+        "webshop",
+        "online shop",
+        "b2b",
+        "b2c",
+        "professionnels",
+        "particuliers",
+    ),
     "business_event": (
         "new store",
         "opening a store",
@@ -188,6 +229,16 @@ FACT_TERM_GROUPS = {
         "new warehouse",
         "nouvel entrepôt",
         "nieuw magazijn",
+        "multiple stores",
+        "multiple locations",
+        "several stores",
+        "plusieurs magasins",
+        "plusieurs sites",
+        "meerdere winkels",
+        "verschillende vestigingen",
+        "e-commerce",
+        "expansion",
+        "uitbreiding",
     ),
 }
 SAFE_STARTER_WORDS = {
@@ -205,6 +256,7 @@ SAFE_STARTER_WORDS = {
     "les",
     "nos",
     "notre",
+    "nous",
     "on",
     "onze",
     "our",
@@ -240,6 +292,15 @@ PAGE_TYPE_TERMS = {
     "locations": ("location", "locations", "store", "stores", "implantation"),
     "technology": ("technology", "technologie", "tech"),
     "operations": ("production", "manufacturing", "logistics", "warehouse"),
+    "news_projects": (
+        "news",
+        "actualite",
+        "nieuws",
+        "project",
+        "projet",
+        "realisatie",
+        "case-study",
+    ),
 }
 SKIPPED_PATH_TERMS = (
     "contact",
@@ -293,6 +354,8 @@ class DiscoveredPageInspection:
     content_hash: str
     facts: tuple[EnrichmentFact, ...]
     redirect_count: int
+    links: tuple[str, ...]
+    http_status: int
 
 
 class SimulatedDiscoveredWebsiteClient:
@@ -569,9 +632,15 @@ class DiscoveredPageEnrichment:
         *,
         client: SafeWebsiteHttpClient | None = None,
         simulation: bool = False,
+        local_prototype: bool = False,
         page_budget_callback: Callable[[], None] | None = None,
         request_budget_callback: Callable[[], None] | None = None,
+        robots_policy: RobotsPolicy | None = None,
     ) -> DiscoveredPageInspection:
+        if local_prototype and not settings.DEBUG:
+            raise WebsiteFetchError(
+                "Local prototype page fetching is allowed only in DEBUG mode."
+            )
         if not simulation:
             if not settings.DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED:
                 raise WebsiteFetchError(
@@ -615,7 +684,10 @@ class DiscoveredPageEnrichment:
                 raise WebsiteFetchError(
                     "Website domain is not admitted by the approved policy."
                 )
-            if not settings.WEBSITE_TERMS_APPROVAL_REFERENCES.get(domain):
+            if (
+                not local_prototype
+                and not settings.WEBSITE_TERMS_APPROVAL_REFERENCES.get(domain)
+            ):
                 raise WebsiteFetchError(
                     "Website terms approval is not configured for this domain."
                 )
@@ -634,7 +706,7 @@ class DiscoveredPageEnrichment:
         if page_budget_callback is not None:
             page_budget_callback()
 
-        robots = RobotsPolicy(
+        robots = robots_policy or RobotsPolicy(
             client,
             request_budget_callback=request_budget_callback,
         )
@@ -680,6 +752,8 @@ class DiscoveredPageEnrichment:
             content_hash=hashlib.sha256(response.body).hexdigest(),
             facts=facts,
             redirect_count=redirect_count,
+            links=page.links,
+            http_status=response.status_code,
         )
 
 
@@ -1003,7 +1077,7 @@ def extract_website_facts(
         for sentence in SENTENCE_SPLIT_RE.split(combined_text)
         if sentence.strip()
     ]
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str]] = set()
 
     for sentence in sentences:
         if not _safe_factual_sentence(sentence, company_name):
@@ -1041,14 +1115,14 @@ def extract_website_facts(
 
 def _add_fact(
     facts: list[EnrichmentFact],
-    seen: set[tuple[str, str]],
+    seen: set[tuple[str, str, str]],
     company_id: str,
     category: str,
     value: str,
     source_url: str,
     excerpt: str,
 ) -> None:
-    key = (category, value.casefold())
+    key = (category, value.casefold(), excerpt.casefold())
     if key in seen:
         return
     seen.add(key)
@@ -1358,21 +1432,44 @@ def _page_type(url: str) -> str:
 
 
 def _page_priority(url: str) -> int:
+    if _page_type(url) == "homepage":
+        return -1
     page_type = _page_type(url)
     priority = {
-        "about": 0,
-        "products_services": 1,
-        "technology": 2,
-        "operations": 3,
-        "locations": 4,
-        "recruitment": 5,
+        "products_services": 0,
+        "locations": 1,
+        "operations": 2,
+        "news_projects": 3,
+        "recruitment": 4,
+        "technology": 5,
+        "about": 6,
     }
     return priority.get(page_type, 10)
 
 
 def _is_skipped_path(url: str) -> bool:
     path = urlsplit(url).path.casefold()
-    return any(term in path for term in SKIPPED_PATH_TERMS)
+    utility_segments = {
+        "cart",
+        "basket",
+        "checkout",
+        "wishlist",
+        "panier",
+        "winkelwagen",
+    }
+    return (
+        any(term in path for term in SKIPPED_PATH_TERMS)
+        or bool(utility_segments.intersection(path.split("/")))
+        or any(
+            re.fullmatch(
+                r"(?:login|wp-login|account|my-account|mon-compte)"
+                r"(?:-\d+)?(?:\.php)?",
+                segment,
+            )
+            for segment in path.split("/")
+        )
+        or path.endswith(".pdf")
+    )
 
 
 def _is_html(content_type: str) -> bool:

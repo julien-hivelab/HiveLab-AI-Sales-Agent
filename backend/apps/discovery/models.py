@@ -83,6 +83,8 @@ class DiscoveryCandidate(models.Model):
     campaign = models.ForeignKey(
         Campaign,
         on_delete=models.PROTECT,
+        null=True,
+        blank=True,
         related_name="discovery_candidates",
     )
     source_key = models.CharField(max_length=100)
@@ -269,6 +271,12 @@ class BravePilotBudget(models.Model):
 class WebsitePilotBudget(models.Model):
     class Key(models.TextChoices):
         S2_P06 = ("s2-p06-website", "S2-P06 website pilot")
+        S2_P09 = ("s2-p09-website", "S2-P09 website pilot")
+        S2_P12 = ("s2-p12-website", "S2-P12 website pilot")
+        S2_P13_RETAIL = ("s2-p13-retail", "S2-P13 retail pilot")
+        S2_P13_WHOLESALE = ("s2-p13-wholesale", "S2-P13 wholesale pilot")
+        S2_P13_INDUSTRY = ("s2-p13-industry", "S2-P13 industry pilot")
+        S2_P18 = ("s2-p18-website", "S2-P18 website pilot")
 
     key = models.CharField(max_length=50, choices=Key.choices, primary_key=True)
     companies_attempted = models.PositiveIntegerField(default=0)
@@ -302,6 +310,143 @@ class WebsitePilotCompanyUsage(models.Model):
 
     def __str__(self) -> str:
         return f"Website pilot usage for {self.company_key}"
+
+
+class ProspectLLMAnalysis(models.Model):
+    class Status(models.TextChoices):
+        COMPLETED = "completed", "Completed"
+        FAILED = "failed", "Failed"
+
+    class CostBasis(models.TextChoices):
+        MOCK = "mock", "Mock (not billed)"
+        LOCAL = "local", "Local model (no hosted cost)"
+        PROVIDER_USAGE = "provider_usage", "Provider-reported usage"
+        CONSERVATIVE_ESTIMATE = "conservative_estimate", "Conservative estimate"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    agent_run = models.ForeignKey(
+        AgentRun,
+        on_delete=models.CASCADE,
+        related_name="prospect_llm_analyses",
+    )
+    source_run = models.ForeignKey(
+        AgentRun,
+        on_delete=models.CASCADE,
+        related_name="prospect_llm_analysis_sources",
+    )
+    candidate = models.ForeignKey(
+        DiscoveryCandidate,
+        on_delete=models.CASCADE,
+        related_name="llm_analyses",
+    )
+    provider = models.CharField(max_length=32)
+    model = models.CharField(max_length=128)
+    status = models.CharField(
+        max_length=12,
+        choices=Status.choices,
+        default=Status.COMPLETED,
+    )
+    input_fingerprint = models.CharField(max_length=64)
+    response_data = models.JSONField(default=dict, blank=True)
+    input_tokens = models.PositiveIntegerField(default=0)
+    output_tokens = models.PositiveIntegerField(default=0)
+    estimated_cost_usd = models.DecimalField(
+        max_digits=16,
+        decimal_places=10,
+        default=0,
+    )
+    cost_basis = models.CharField(
+        max_length=24,
+        choices=CostBasis.choices,
+        default=CostBasis.MOCK,
+    )
+    duration_ms = models.PositiveIntegerField(default=0)
+    inference_metrics = models.JSONField(default=dict, blank=True)
+    error_message = models.CharField(max_length=500, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "candidate__proposed_name", "provider", "model"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["agent_run", "candidate", "provider", "model"],
+                name="unique_candidate_llm_model_per_run",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(status__in=["completed", "failed"]),
+                name="prospect_llm_analysis_valid_status",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["candidate", "created_at"],
+                name="llm_candidate_created_idx",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.candidate} - {self.provider}/{self.model}"
+
+
+class CommercialReviewEvent(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        ACCEPTED = "accepted", "Accepted"
+        REJECTED = "rejected", "Rejected"
+        NEEDS_RESEARCH = "needs_research", "Needs research"
+
+    class Priority(models.TextChoices):
+        UNSET = "unset", "Not set"
+        HIGH = "high", "High"
+        MEDIUM = "medium", "Medium"
+        LOW = "low", "Low"
+
+    class IdentityStatus(models.TextChoices):
+        UNVERIFIED = "unverified", "Unverified"
+        CONFIRMED = "confirmed", "Confirmed by reviewer"
+        CONTESTED = "contested", "Contested by reviewer"
+
+    candidate = models.ForeignKey(
+        DiscoveryCandidate, on_delete=models.CASCADE, related_name="commercial_reviews"
+    )
+    reviewer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="commercial_review_events",
+    )
+    status = models.CharField(max_length=20, choices=Status.choices)
+    priority = models.CharField(max_length=10, choices=Priority.choices)
+    identity_status = models.CharField(max_length=12, choices=IdentityStatus.choices)
+    identity_url = models.URLField(max_length=1000, blank=True)
+    note = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [
+            models.Index(
+                fields=["candidate", "-created_at", "-id"],
+                name="commercial_review_latest_idx",
+            )
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    status__in=["pending", "accepted", "rejected", "needs_research"]
+                ),
+                name="commercial_review_valid_status",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(priority__in=["unset", "high", "medium", "low"]),
+                name="commercial_review_valid_priority",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    identity_status__in=["unverified", "confirmed", "contested"]
+                ),
+                name="commercial_review_valid_identity",
+            ),
+        ]
 
 
 class SourceRetentionPolicy(models.Model):
@@ -529,3 +674,55 @@ class EstablishmentUnit(models.Model):
 
     def __str__(self) -> str:
         return self.establishment_number
+
+
+class OdooExportBatch(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class OdooPreparation(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class OdooExportPreview(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    preparation = models.ForeignKey(
+        OdooPreparation, on_delete=models.CASCADE, related_name="items"
+    )
+    requested_company_id = models.UUIDField()
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, null=True)
+    candidate = models.ForeignKey(DiscoveryCandidate, on_delete=models.CASCADE, null=True)
+    analysis = models.ForeignKey(ProspectLLMAnalysis, on_delete=models.CASCADE, null=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    content = models.JSONField(default=dict)
+    duplicates = models.JSONField(default=list)
+    target_fingerprint = models.CharField(max_length=64, blank=True)
+    tag_ids = models.JSONField(default=list)
+    assignment = models.JSONField(default=dict)
+    sections = models.JSONField(default=dict)
+    blockers = models.JSONField(default=list)
+    status = models.CharField(max_length=20, default="queued")
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(db_index=True)
+
+
+class OdooExport(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.OneToOneField(Company, on_delete=models.PROTECT)
+    candidate = models.ForeignKey(DiscoveryCandidate, on_delete=models.SET_NULL, null=True)
+    analysis = models.ForeignKey(ProspectLLMAnalysis, on_delete=models.SET_NULL, null=True)
+    batch = models.ForeignKey(OdooExportBatch, on_delete=models.PROTECT, related_name="items")
+    status = models.CharField(max_length=16, default="queued")
+    content = models.JSONField(default=dict)
+    approved_duplicate_ids = models.JSONField(default=list)
+    approved_tag_ids = models.JSONField(default=list)
+    approved_assignment = models.JSONField(default=dict)
+    target_fingerprint = models.CharField(max_length=64)
+    odoo_id = models.PositiveBigIntegerField(null=True, blank=True)
+    error = models.CharField(max_length=255, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)

@@ -22,6 +22,7 @@ class Company(models.Model):
     website = models.URLField(max_length=500, blank=True)
     region = models.CharField(max_length=100, blank=True)
     is_active = models.BooleanField(null=True, blank=True)
+    is_simulated = models.BooleanField(default=False, db_index=True)
     nace_codes = models.JSONField(default=list, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

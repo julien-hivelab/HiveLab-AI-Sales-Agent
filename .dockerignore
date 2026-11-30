@@ -9,3 +9,6 @@
 **/.pytest_cache
 **/.ruff_cache
 **/*.egg-info
+**/node_modules
+**/dist
+KboOpenData_0555_2026_11_25_Full.zip

@@ -2,10 +2,17 @@
 
 ## Statut et portée
 
-Politique interne approuvée pour la préparation du pilote S2-P06. Cette
-approbation ne constitue pas une autorisation générale de réutiliser des contenus
-soumis à des restrictions externes. La licence, les conditions d'accès et les
-restrictions de chaque source priment toujours sur les durées définies ici.
+Les durées internes ci-dessous ont été validées dans la demande S2-P08 reçue le
+2026-11-25T23:47:42.873+01:00. Cette validation porte uniquement sur les plafonds
+de conservation internes. Elle ne constitue ni une approbation vérifiée des
+contrôles d'accès, ni une acceptation de licence BCE, ni une autorisation donnée
+par les sites. La licence, les conditions d'accès et les restrictions de chaque
+source priment toujours sur les durées définies ici.
+
+L'identité de l'approbateur n'est pas enregistrée dans ce document. La validation
+doit être reliée à un compte Django staff actif lors de l'approbation durable :
+`SourceRetentionPolicy.approved_by` et `approved_at` sont alors renseignés par
+l'application. Ne pas saisir une identité ou une date manuellement.
 
 Le périmètre est limité à la prospection B2B de personnes morales belges, aux
 données BCE dont la réutilisation est autorisée et aux pages publiques des
@@ -50,24 +57,24 @@ consultation ou actualisation autorisée.
 
 | Catégorie | Plafond |
 | --- | ---: |
-| Données BCE de personnes morales | 24 mois |
-| HTML brut | 24 heures |
-| Faits commerciaux issus de pages originales | 12 mois |
-| Signaux et hypothèses commerciales | 6 mois |
-| Preuves (URL, date de consultation et référence de source) | 12 mois |
+| Données BCE de personnes morales | 730 jours |
+| HTML brut | 1 jour maximum |
+| Faits commerciaux issus de pages originales | 365 jours |
+| Signaux et hypothèses commerciales | 180 jours |
+| Preuves (URL, date de consultation et référence de source) | 365 jours |
 | Journaux techniques sans données personnelles | 30 jours |
 
 Le pipeline ne persiste pas le HTML brut : les octets HTTP ne sont utilisés qu'en
 mémoire pour l'extraction, puis abandonnés. Cette règle est plus stricte que le
-plafond de 24 heures. Les extraits factuels utilisés comme preuve restent soumis
-au plafond de 12 mois; les hypothèses et candidats de qualification expirent au
-plus tard après 6 mois.
+plafond d'un jour. Les extraits factuels utilisés comme preuve expirent au plus
+tard après 365 jours; les hypothèses et candidats de qualification expirent au
+plus tard après 180 jours.
 
-## Plafonds S2-P06
+## Plafonds du pilote à deux entreprises (S2-P08)
 
-- 10 personnes morales au maximum.
+- 2 personnes morales au maximum.
 - 3 pages métier au maximum par entreprise.
-- 30 requêtes HTTP au maximum pour le pilote, redirections et tentatives échouées
+- 10 requêtes HTTP au maximum pour le pilote, redirections et tentatives échouées
   comprises.
 - Aucun crawl récursif; seules les pages explicitement sélectionnées sont
   consultées.
@@ -88,11 +95,14 @@ plafonds et l'absence de tâches d'outreach. Un préflight bloqué interdit tout
 consultation réelle. Une autorisation utilisateur explicite, donnée après
 présentation des domaines et des limites, est requise pour le premier accès HTTP.
 
-Après identification d'un administrateur Django actif, les durées peuvent être
-enregistrées dans la base par `python manage.py apply_s2p06_retention_policy
---approver-username <utilisateur-staff>`. La commande est auditable et distincte
-de cette approbation documentaire; son préflight doit réussir avant toute
-consultation.
+La commande `python manage.py apply_s2p06_retention_policy
+--approver-username <utilisateur-staff>` enregistre et approuve les deux
+politiques; elle n'est pas une commande de brouillon. Elle fixe la référence
+interne et renseigne l'approbateur actif ainsi que l'heure de validation. Son
+option `--dry-run` n'écrit pas les politiques, mais requiert également un compte
+staff actif. L'approbation durable ne doit être effectuée qu'après vérification
+des valeurs et de l'approbation interne; elle ne remplace jamais les autorisations
+externes. Le préflight doit réussir avant toute consultation réelle.
 
 En cas d'erreur, dépassement, restriction contractuelle, changement de
 configuration, redirection inattendue, domaine ambigu ou rétention non approuvée,

@@ -42,7 +42,7 @@ class CampaignListView(generics.ListAPIView):
 
 
 class CompanyListView(generics.ListAPIView):
-    queryset = Company.objects.all()
+    queryset = Company.objects.filter(is_simulated=False)
     serializer_class = CompanySerializer
     filterset_fields = ["region"]
     search_fields = ["name", "domain", "enterprise_number"]
@@ -50,7 +50,7 @@ class CompanyListView(generics.ListAPIView):
 
 
 class CompanyDetailView(generics.RetrieveAPIView):
-    queryset = Company.objects.all()
+    queryset = Company.objects.filter(is_simulated=False)
     serializer_class = CompanySerializer
 
 

@@ -217,7 +217,12 @@ def _expired_technical_logs_query(now):
         ("bce-csv", ("bce_csv_import",)),
         (
             "website",
-            ("discovery_orchestration", "prospect_discovery", "website_enrichment"),
+            (
+                "bce_website_pilot",
+                "discovery_orchestration",
+                "prospect_discovery",
+                "website_enrichment",
+            ),
         ),
     ):
         cutoff = _source_category_cutoff(source_key, "technical_metadata", now)

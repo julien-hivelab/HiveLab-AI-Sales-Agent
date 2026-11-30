@@ -20,6 +20,31 @@ obligations de conservation doivent être vérifiés avant toute activation rée
   signaux simulés restent `unverified`; aucune recherche LLM ou tâche email n'est
   effectuée.
 
+## Export Odoo CRM
+
+L'intégration utilise l'API JSON-2 d'Odoo 19. Renseigner localement `ODOO_URL`,
+`ODOO_API_KEY` et, si nécessaire, `ODOO_DATABASE` dans `.env`, sans partager ni
+committer la clé. `ODOO_TEAM_ID`, `ODOO_SALES_USER_ID`, `ODOO_EMAIL_LANGUAGE`
+et `ODOO_SIGNATURE` sont facultatifs. Les noms des étiquettes sont configurables
+dans `.env.example` ; elles doivent être disponibles dans Odoo. L'export est
+désactivé par défaut avec `ODOO_EXPORT_ENABLED=false`.
+
+Après configuration et redémarrage du worker, tester la connexion en lecture
+seule, sans créer de piste :
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml exec -T worker python manage.py check_odoo_connection
+```
+
+Un utilisateur autorisé peut préparer jusqu'à 100 entreprises depuis React,
+consulter les blocages et doublons, puis relire et modifier les brouillons.
+Une revue humaine acceptée et une confirmation explicite sont nécessaires avant
+création. Activer `ODOO_EXPORT_ENABLED` uniquement après autorisation. Les
+sources sont conservées séparément des hypothèses ; aucun email n'est envoyé.
+En cas de résultat Odoo incertain, la réconciliation ne crée pas une deuxième
+piste ; une vérification humaine peut rester nécessaire. Voir
+[l'interface commerciale](frontend/README.md) pour le suivi des lots.
+
 ## Prérequis et installation Windows
 
 - Python 3.12 ou ultérieur.
@@ -94,6 +119,111 @@ migrations à son démarrage. PostgreSQL conserve ses données dans le volume
 `postgres_data`; ne pas utiliser `down -v` pour un arrêt ordinaire.
 La commande Compose utilise le serveur Django de développement, pas une
 configuration de déploiement.
+
+## Interface de revue commerciale S2-P17
+
+L'interface React/Vite utilise l'API Django, PostgreSQL et l'authentification
+par session Django. Les appels passent par le proxy Vite sur la même origine ;
+le jeton CSRF est fourni par l'API et les cookies restent HttpOnly. Aucun secret
+de fournisseur n'est envoyé au navigateur. Les services de ce profil sont
+réservés au développement local, pas à une exposition publique.
+
+Depuis la racine du dépôt, après avoir configuré `.env` :
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml up -d postgres redis
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml --profile frontend run --rm --no-deps api-dev python manage.py migrate
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml --profile frontend up -d --build worker api-dev frontend
+```
+
+Ouvrir <http://localhost:5173>. La première utilisation peut télécharger l'image
+Node et les dépendances npm. Le frontend et l'API de développement écoutent
+uniquement sur la machine locale, respectivement sur les ports 5173 et 8001.
+Les dépendances Node utilisent un volume distinct ; ne pas supprimer le volume
+PostgreSQL. Le code backend est monté dans `api-dev` ; ce service ne remplace ni
+ne redéploie le service `api` existant.
+
+Se connecter avec un compte Django **staff** via le lien de connexion. Il faut
+les permissions `companies.view_company`, `discovery.view_discoverycandidate` et
+`discovery.view_prospectllmanalysis` pour consulter les données, et
+`discovery.change_discoverycandidate` pour enregistrer des revues et lancer une découverte. Un
+superutilisateur possède ces permissions. Si aucun compte n'existe, en créer un
+interactivement sans mettre de mot de passe dans une commande :
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml --profile frontend run --rm --no-deps api-dev python manage.py createsuperuser
+```
+
+La liste contient les candidats `persisted-website-facts` encore dans leur période
+de conservation. Le nombre d'entreprises est celui des enregistrements Company ;
+les répartitions par région et par campagne concernent les candidats visibles.
+La campagne est un segment de qualification et **pas** un secteur d'activité
+établi. Le fit affiché est celui enregistré sur le candidat, pas nécessairement
+celui d'une réévaluation ultérieure. Les nombres de faits et d'hypothèses
+proviennent de la dernière analyse v2.1 ; un tiret signifie qu'elle manque.
+Les fiches plus anciennes restent consultables dans Django Admin.
+
+Les décisions commerciales sont enregistrées séparément des statuts historiques
+de découverte et des analyses IA : chaque événement garde l'utilisateur,
+l'horodatage, la note et l'état complet de la revue. La confirmation du lien
+BCE/site est une déclaration humaine attachée à l'URL courante, non une
+vérification automatique ; elle redevient non vérifiée si cette URL change.
+Les hypothèses IA et les extraits observés restent distincts et nécessitent une
+validation humaine. Aucune action commerciale n'est créée automatiquement.
+
+### Discovery
+
+La page Discovery lance des tâches Celery indépendantes du navigateur et affiche
+leur progression. Le mode **simulation** utilise des entreprises, pages et
+analyses fictives, identifiées dans Prospects et exclues du dashboard réel ; il
+ne contacte ni sites externes ni Ollama. Le mode **réel** nécessite une
+confirmation explicite et un worker disponible sur les queues `discovery` et
+`research`.
+
+Le worker monte l'archive BCE en lecture seule. Par défaut, Compose utilise
+`KboOpenData_0555_2026_11_25_Full.zip` à la racine ; `BCE_ARCHIVE_HOST_PATH`
+permet de choisir une autre archive dans `.env`. Le worker utilise Ollama avec
+`LLM_PROVIDER` et `LLM_MODEL` configurables ; ses valeurs par défaut Compose
+sont respectivement `ollama` et `qwen3.6:latest`. `LLM_OLLAMA_BASE_URL` doit
+désigner l'hôte local ou une adresse IP privée du réseau local. Le provider
+payant est interdit pour cette découverte.
+
+La sélection BCE est indépendante des campagnes : par défaut, tous les secteurs
+sont admissibles. Pour préparer le pilote demandé, sélectionner explicitement le
+profil « Pilote 100 », les trois campagnes, Wallonie et Bruxelles, et 100
+entreprises. Ce profil sélectionne 35 retail, 35 wholesale et 30 industry ;
+chaque entreprise est ensuite évaluée pour toutes les campagnes choisies.
+Les entreprises déjà enregistrées sont exclues par prudence. Le
+profil persistant S2-P18 partage entre ses exécutions un maximum de 100
+entreprises, 300 pages et 600 requêtes HTTP, avec au plus trois pages par
+entreprise. Son budget ne se réinitialise pas automatiquement.
+
+L'évaluation S2-P19 sépare le potentiel par campagne, la qualité des
+informations et l'intention d'achat. Une analyse locale produit des hypothèses
+pour l'ensemble des campagnes sélectionnées lorsque les extraits exploitables
+et leur conservation le permettent ; elle ne confirme ni un besoin ni un lien
+BCE/site. Les solutions proposées par campagne sont définies dans
+`backend/apps/discovery/llm/campaign_capabilities.json`. Les anciennes analyses
+et décisions restent consultables.
+
+Le mode réel est un **prototype local en DEBUG** : il ne déclare pas les droits
+de réutilisation BCE ni les conditions des sites comme approuvés. Les contrôles
+de conservation, d'identité, de domaines, de robots et les plafonds restent
+applicables. Un échec arrête l'exécution et est affiché ; il ne relance pas
+automatiquement les appels réseau. Après interruption d'un worker, examiner
+une exécution éventuellement restée en cours avant d'en relancer une. Aucune
+API payante, aucun email, outreach ou création CRM n'est utilisé.
+
+Validation :
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml --profile test run --rm --no-deps test pytest apps/tests
+Set-Location frontend
+npm ci
+npm test
+npm run build
+Set-Location ..
+```
 
 ## Import BCE local
 
@@ -290,7 +420,153 @@ des mesures d'activité, pas nécessairement des catégories disjointes à somme
 Une même observation réimportée met à jour son enregistrement; deux sources
 distinctes gardent chacune leur provenance.
 
+## Analyse LLM de prospects
+
+L'analyse LLM utilise uniquement les diagnostics déjà persistés. Django assemble
+les données BCE et les extraits exacts avec URL, date et statut de vérification.
+Le contrat `commercial_hypotheses_v2_1` demande au modèle uniquement des
+hypothèses, applications conditionnelles, questions, priorité et inconnues.
+Il n'envoie ni codes NACE ni scores historiques au modèle; ceux-ci restent
+disponibles dans les données conservées. Le HTML, les coordonnées de contact et
+les adresses ne sont pas inclus dans le prompt. Les identifiants de faits,
+applications et priorités sont validés structurellement.
+
+Le fournisseur par défaut est `mock`. Les fournisseurs disponibles sont
+`mock`, `ollama` (API native ou compatible OpenAI) et `openai_compatible`.
+`LLM_OUTPUT_LANGUAGE` indique au modèle la langue des analyses (par défaut `en`;
+par exemple `fr` ou `nl`). Les extraits source restent dans leur langue originale.
+La langue est demandée au modèle, mais pas vérifiée automatiquement.
+Ollama n'est jamais remplacé automatiquement par un fournisseur externe.
+`LLM_OLLAMA_BASE_URL` utilise par défaut
+`http://host.docker.internal:11434`, adapté si Ollama tourne sur le PC Windows
+hôte de Docker. Pour une instance Ollama sur une autre machine du réseau local,
+renseigner dans `.env` son URL privée, par exemple
+`LLM_OLLAMA_BASE_URL=http://<IP_LAN>:11434` (remplacer `<IP_LAN>`, sans inscrire
+l'adresse dans le dépôt). L'instance distante doit écouter sur une interface
+accessible du réseau local et le pare-feu doit autoriser TCP/11434 depuis le PC
+hôte; ne pas exposer l'API Ollama à Internet.
+Les analyses et comparaisons sont enregistrées dans Django Admin sous
+**Prospect LLM analyses**; chaque résultat garde son fournisseur, modèle, durée,
+tokens, estimation de coût et références. Les candidats restent à valider par un
+humain.
+
+Une première validation sans réseau ni frais, stockée dans PostgreSQL :
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml run --rm --no-deps api python manage.py analyze_prospects_llm --source-run-id 6e1102af-9ba1-4c19-bc66-e3541946ffb0 --provider mock --model mock-v1 --apply
+```
+
+Pour exécuter Ollama local, configurer `LLM_PROVIDER=ollama`, `LLM_MODEL`,
+`LLM_OLLAMA_BASE_URL` et `LLM_OLLAMA_API_MODE=native` (ou
+`openai_compatible`), puis ajouter `--live --apply`. La commande vérifie d'abord
+que le modèle existe. Après avoir renseigné l'URL dans `.env`, tester d'abord
+l'accès depuis Windows puis depuis un conteneur utilisant ce même fichier `.env` :
+
+```powershell
+$OllamaBaseUrl = Read-Host "URL Ollama, par exemple http://<IP_LAN>:11434"
+Invoke-RestMethod -Uri "$($OllamaBaseUrl.TrimEnd('/'))/api/tags" -TimeoutSec 5
+
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml run --rm --no-deps api python -c "import os,urllib.request; url=os.environ['LLM_OLLAMA_BASE_URL'].rstrip('/')+'/api/tags'; print(urllib.request.urlopen(url,timeout=5).read().decode())"
+```
+
+Le résultat `/api/tags` fournit les noms exacts à utiliser dans `LLM_MODEL` et
+`--model`. `LLM_MAX_OUTPUT_TOKENS` borne la sortie à 2048 tokens par défaut,
+dans la limite du plafond total par entreprise. Une sortie tronquée est signalée
+comme échec et n'est pas enregistrée comme fiche valide. Avec l'API native,
+`LLM_OLLAMA_THINK=false` demande la désactivation du raisonnement lorsque le
+modèle le permet; `true` l'active et `auto` laisse le choix au modèle. Ce réglage
+n'est pas transmis à l'API compatible OpenAI. Les durées de chargement, de
+traitement du prompt et de génération sont conservées en nanosecondes lorsque
+Ollama les fournit. La présence éventuelle d'un champ de raisonnement est
+consignée sans stocker son contenu; Ollama ne fournit pas nécessairement un
+décompte distinct de tokens de raisonnement.
+
+Les extraits du site sont marqués `observed` et restent `unverified` tant qu'ils
+n'ont pas été vérifiés. Les analyses et suggestions du modèle sont marquées
+`inferred`; les informations manquantes sont `unknown`. La validation du JSON et
+des références ne prouve pas qu'une affirmation découle réellement de l'extrait :
+la revue humaine est indispensable. Aucun HTML brut n'est conservé.
+Les diagnostics d'identité ambiguë bloquent l'analyse. Les extraits de cookies,
+de stockage numérique et des pages historiques identifiées par leur URL sont
+écartés; ce filtrage ne détecte pas nécessairement tous les textes historiques.
+Les anciennes fiches restent consultables. La priorité, ses critères et toutes
+les suggestions sont des appréciations du modèle, non des faits vérifiés.
+
+Le profil `--local-prototype --pilot-s2-p12` du pilote BCE limite durablement
+son propre budget à 5 entreprises, 3 pages par entreprise, 15 pages et
+30 requêtes HTTP, robots.txt et redirections compris. Il ne réinitialise pas
+les budgets précédents et conserve les restrictions techniques existantes.
+Il n'établit pas l'acceptation de la licence BCE ni des conditions externes.
+Le profil `--local-prototype --pilot-s2-p13 retail|wholesale|industry` utilise
+trois budgets distincts et persistants, chacun borné à 10 entreprises,
+30 pages et 60 requêtes HTTP, soit 180 requêtes au maximum au total. Il ne
+réinitialise aucun budget précédent et ne modifie pas les contrôles robots/SSRF.
+Le parcours évite les destinations finales déjà consultées, les pages de panier,
+de connexion ou de compte et les liens PDF. Une identité ambiguë dans les
+diagnostics empêche la création d'un candidat lors de la réévaluation; elle
+doit être examinée humainement.
+Lors de la réévaluation, `reassess_discovery_run --skip-existing-companies
+--apply` évite de créer une seconde entrée pour une entreprise déjà candidate.
+Pour analyser un candidat existant avec les diagnostics d'un nouveau pilote,
+`analyze_prospects_llm --source-run-id <RUN_CANDIDAT> --evidence-run-id
+<RUN_PREUVES>` réutilise le candidat et exige une correspondance BCE exacte
+dans les diagnostics du nouveau run, sans nouvelle consultation web.
+
+`requalify_prospects --run-id <RUN_SOURCE>` prévisualise une réévaluation
+des extraits persistés sans appel HTTP; ajouter `--apply` l'enregistre dans un
+run distinct et crée les candidats admissibles pour revue humaine, sous réserve
+du budget de rétention. Les réexécutions pour la même version et le même seuil
+retournent le résultat enregistré. Le barème S2-P14 est expérimental et n'est
+pas comparable aux scores historiques; les extraits et l'association du site
+à l'entité BCE restent à vérifier. Les motifs de filtrage et les contrôles
+LLM ciblés ne remplacent pas une revue humaine.
+
+Pour une API payante, configurer
+`LLM_PROVIDER=openai_compatible`, `LLM_OPENAI_COMPATIBLE_BASE_URL` (URL HTTPS
+incluant le préfixe API, par exemple `/v1`), `LLM_OPENAI_COMPATIBLE_API_KEY`,
+`LLM_MODEL_PRICING_JSON` et `LLM_MAX_BUDGET_USD_PER_RUN`. Le JSON de prix doit
+contenir les tarifs réels par modèle, en USD par million de tokens, sans valeur
+par défaut inventée :
+
+```text
+{"openai_compatible:MODEL":{"input_usd_per_1m_tokens":"...","output_usd_per_1m_tokens":"..."}}
+```
+
+Une analyse externe exige **les deux** options `--live --authorize-paid` et
+`--apply`. Le budget préflight réserve le coût maximal selon le plafond de tokens;
+les usages et coûts sont ensuite journalisés à partir du fournisseur ou d'une
+estimation conservatrice. Aucune répétition automatique n'est effectuée. Pour
+comparer deux modèles sur les mêmes données persistées, ajouter
+`--compare-provider` et `--compare-model`; aucune page d'entreprise n'est
+reconsultée. Exemple de forme de commande, sans autoriser son exécution :
+
+```powershell
+python manage.py analyze_prospects_llm --source-run-id <RUN_ID> --provider ollama --model <OLLAMA_MODEL> --compare-provider openai_compatible --compare-model <EXTERNAL_MODEL> --live --authorize-paid --apply
+```
+
+Ne pas ajouter `--authorize-paid` avant d'avoir validé le modèle, les tarifs et le
+plafond de budget. Anthropic et Gemini ne sont pas encore implémentés; ils pourront
+être ajoutés comme adaptateurs au même contrat sans changer le schéma commun.
+
 ## Tests et qualité
+
+L'image de test dédiée installe les extras `dev` de `backend\pyproject.toml`
+une seule fois à sa construction. Elle exécute les tests contre PostgreSQL et
+inclut Ruff. Depuis la racine du dépôt :
+
+```powershell
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml --profile test build test
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml --profile test run --rm test
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml --profile test run --rm test ruff check .
+docker compose -p hivelab-sales-agent --env-file .env -f infrastructure\docker-compose.yml --profile test run --rm test ruff format --check .
+```
+
+The test service mounts the current `backend` folder, so code edits need no
+reinstallation; rebuild only when dependency manifests change. It uses the
+existing PostgreSQL volume and creates/destroys only Django's isolated test
+database.
+
+Pour un environnement virtuel Windows local, les commandes restent disponibles :
 
 Depuis la racine :
 
@@ -372,6 +648,6 @@ activés.
   autorisation des domaines.
 - La simulation ne prouve ni l'exactitude d'une observation ni sa pertinence
   commerciale. Aucun signal simulé ne doit être interprété comme une preuve réelle.
-- Aucun LLM, email, contact personnel ou traitement `outreach` n'est exécuté.
+- La simulation n'exécute aucun appel LLM réel, email ou traitement `outreach`.
 - La détection des signaux est déterministe et peut manquer des formulations
   implicites; les cas ambigus doivent rester non vérifiés ou être écartés.

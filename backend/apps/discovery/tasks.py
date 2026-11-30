@@ -124,3 +124,10 @@ def discover_company_batch_task(
         fail_run(run_id, f"dispatch:discovery:{run_id}", "discovery", exc)
         raise
     return result
+
+
+from apps.discovery.discovery_control import discovery_step_task  # noqa: E402,F401
+from apps.discovery.odoo_export import (  # noqa: E402,F401
+    export_odoo_batch_task,
+    prepare_odoo_item_task,
+)

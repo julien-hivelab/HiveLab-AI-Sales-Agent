@@ -179,7 +179,7 @@ def test_s2p06_retention_windows_are_independent_and_purged_separately():
         retention_expires_at=now - timedelta(seconds=1),
     )
     run = AgentRun.objects.create(
-        workflow_type="discovery_orchestration",
+        workflow_type="bce_website_pilot",
         status=AgentRun.Status.COMPLETED,
         finished_at=now - timedelta(days=31),
         input_data={"technical": "synthetic"},
@@ -227,7 +227,7 @@ def test_s2p06_policy_command_records_approved_periods_with_staff_audit():
     assert website.source_records_retention_days == 365
     assert website.page_content_retention_days == 1
     assert website.facts_retention_days == 365
-    assert website.signals_retention_days == 183
+    assert website.signals_retention_days == 180
     assert website.signal_evidence_retention_days == 365
     assert website.technical_metadata_retention_days == 30
     assert bce.company_data_retention_days == 730

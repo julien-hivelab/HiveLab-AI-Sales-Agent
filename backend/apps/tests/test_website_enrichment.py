@@ -11,6 +11,7 @@ from apps.companies.models import Company
 from apps.discovery.bce_csv import BCE_OPEN_DATA_FORMAT
 from apps.discovery.models import DataSource, SourceRecord, SourceRetentionPolicy
 from apps.discovery.safe_http import (
+    HttpPageResponse,
     RobotsDisallowed,
     RobotsPolicy,
     SafeWebsiteHttpClient,
@@ -620,6 +621,31 @@ def test_service_extracts_safe_facts_and_is_idempotent():
     assert SourceRecord.objects.filter(company=company).count() == 2
     assert second.stats["records_created"] == 0
     assert second.stats["records_unchanged"] == 2
+
+
+def test_extraction_preserves_distinct_commercial_excerpts_without_contacts():
+    from apps.discovery.website_enrichment import extract_website_facts
+
+    page = parse_website_page(
+        HttpPageResponse(
+            url="https://example.test/",
+            status_code=200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            body=(
+                b"<p>Nous proposons des produits pour les professionnels.</p>"
+                b"<p>Nos produits sont disponibles en boutique en ligne.</p>"
+                b"<p>Notre atelier assure la fabrication et la livraison.</p>"
+                b"<p>Contactez sales@example.test pour notre logiciel Odoo.</p>"
+            ),
+        )
+    )
+    facts = extract_website_facts(page, "https://example.test/")
+    excerpts = {fact.excerpt for fact in facts}
+    assert any("professionnels" in excerpt for excerpt in excerpts)
+    assert any("boutique en ligne" in excerpt for excerpt in excerpts)
+    assert any("fabrication" in excerpt for excerpt in excerpts)
+    assert all("sales@example.test" not in excerpt for excerpt in excerpts)
+    assert all(fact.verification_status == "unverified" for fact in facts)
 
 
 def test_page_limit_deduplicates_links_and_disabled_mode_makes_no_request():

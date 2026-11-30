@@ -11,6 +11,10 @@ from apps.discovery.models import (
     SourceRetentionPolicy,
     WebsitePilotBudget,
 )
+from apps.discovery.pilot_limits import (
+    website_pilot_global_limits,
+    website_pilot_http_limit,
+)
 from apps.discovery.pilot_queries import (
     BRAVE_PILOT_MAX_QUERIES,
     BRAVE_PILOT_MAX_REQUESTS,
@@ -32,11 +36,18 @@ from apps.discovery.retention_purge import run_retention_purge
 def s2p06_website_pilot_preflight(
     *,
     enterprise_numbers: list[str] | None = None,
+    local_prototype: bool = False,
+    website_budget_key: str = WebsitePilotBudget.Key.S2_P06,
+    allow_recursive_crawl: bool = False,
+    required_http_requests: int | None = None,
 ) -> dict[str, object]:
     checks = []
 
-    def add(name: str, ok: bool, detail: str) -> None:
-        checks.append({"name": name, "ok": ok, "detail": detail})
+    def add(name: str, ok: bool, detail: str, *, skipped: bool = False) -> None:
+        check = {"name": name, "ok": ok, "detail": detail}
+        if skipped:
+            check["skipped"] = True
+        checks.append(check)
 
     company_filters = {}
     if enterprise_numbers is not None:
@@ -100,16 +111,24 @@ def s2p06_website_pilot_preflight(
             )
         ),
     )
-    try:
-        require_bce_open_data_reuse_approval()
-    except SourceRetentionError as exc:
-        add("BCE Open Data license acceptance", False, str(exc))
-    else:
+    if local_prototype:
         add(
             "BCE Open Data license acceptance",
-            True,
-            "explicit license-acceptance reference configured",
+            False,
+            "not asserted or recorded; local prototype only",
+            skipped=True,
         )
+    else:
+        try:
+            require_bce_open_data_reuse_approval()
+        except SourceRetentionError as exc:
+            add("BCE Open Data license acceptance", False, str(exc))
+        else:
+            add(
+                "BCE Open Data license acceptance",
+                True,
+                "explicit license-acceptance reference configured",
+            )
     domains = sorted({company.domain for company in selected if company.domain})
     ambiguous_domains = sorted(
         domain
@@ -164,6 +183,7 @@ def s2p06_website_pilot_preflight(
                 else "no candidate domains to verify"
             )
         ),
+        skipped=local_prototype and bool(terms_missing),
     )
     add(
         "Internal domain-admission policy",
@@ -179,7 +199,7 @@ def s2p06_website_pilot_preflight(
     add(
         "Brave Search disabled",
         not settings.WEB_SEARCH_ENABLED,
-        "disabled for S2-P06"
+        "disabled for the selected pilot profile"
         if not settings.WEB_SEARCH_ENABLED
         else "must be disabled",
     )
@@ -202,12 +222,20 @@ def s2p06_website_pilot_preflight(
         ),
     )
     add(
-        "Recursive website crawler disabled",
-        not settings.WEBSITE_RECURSIVE_CRAWL_ENABLED,
         (
-            "disabled; only explicitly selected original pages may be fetched"
-            if not settings.WEBSITE_RECURSIVE_CRAWL_ENABLED
-            else "must be disabled for the S2-P06 pilot"
+            "Bounded website crawler"
+            if allow_recursive_crawl
+            else "Recursive website crawler disabled"
+        ),
+        settings.WEBSITE_RECURSIVE_CRAWL_ENABLED == allow_recursive_crawl,
+        (
+            "enabled with the three-page per-company cap"
+            if allow_recursive_crawl and settings.WEBSITE_RECURSIVE_CRAWL_ENABLED
+            else (
+                "disabled; only selected original pages may be fetched"
+                if not settings.WEBSITE_RECURSIVE_CRAWL_ENABLED
+                else "crawler setting does not match the selected pilot profile"
+            )
         ),
     )
     add(
@@ -215,47 +243,56 @@ def s2p06_website_pilot_preflight(
         _policy_is_approved("website", WEBSITE_RETENTION_CATEGORIES),
         "approved and audited website retention policy is configured",
     )
+    pilot_http_limit = website_pilot_http_limit(website_budget_key)
     add(
         "Website limits",
         (
             1 <= settings.DISCOVERY_PILOT_MAX_COMPANIES <= 10
             and 1 <= settings.DISCOVERY_PILOT_MAX_PAGES_PER_COMPANY <= 3
             and 1 <= settings.DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES <= 30
-            and 1 <= settings.DISCOVERY_PILOT_MAX_HTTP_REQUESTS <= 30
+            and 1 <= settings.DISCOVERY_PILOT_MAX_HTTP_REQUESTS <= pilot_http_limit
             and 1 <= settings.DISCOVERY_PILOT_MAX_CANDIDATES <= 15
         ),
         (
             f"companies={min(settings.DISCOVERY_PILOT_MAX_COMPANIES, 10)}; "
             f"pages/company={min(settings.DISCOVERY_PILOT_MAX_PAGES_PER_COMPANY, 3)}; "
             f"pages={min(settings.DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES, 30)}; "
-            f"HTTP requests={min(settings.DISCOVERY_PILOT_MAX_HTTP_REQUESTS, 30)}; "
+            "HTTP requests="
+            f"{min(settings.DISCOVERY_PILOT_MAX_HTTP_REQUESTS, pilot_http_limit)} "
+            f"(profile maximum={pilot_http_limit}); "
             f"candidates={min(settings.DISCOVERY_PILOT_MAX_CANDIDATES, 15)}"
         ),
     )
-    usage = WebsitePilotBudget.objects.filter(pk=WebsitePilotBudget.Key.S2_P06).first()
+    usage = WebsitePilotBudget.objects.filter(pk=website_budget_key).first()
     used = {
         "companies": usage.companies_attempted if usage else 0,
         "pages": usage.pages_attempted if usage else 0,
         "http_requests": usage.http_requests_attempted if usage else 0,
         "candidates": usage.candidates_retained if usage else 0,
     }
+    company_limit, page_limit, candidate_limit = website_pilot_global_limits(
+        website_budget_key
+    )
+    http_limit = (
+        pilot_http_limit
+        if website_budget_key == WebsitePilotBudget.Key.S2_P18
+        else min(settings.DISCOVERY_PILOT_MAX_HTTP_REQUESTS, pilot_http_limit)
+    )
     remaining = {
-        "companies": max(
-            0, min(settings.DISCOVERY_PILOT_MAX_COMPANIES, 10) - used["companies"]
-        ),
-        "pages": max(
-            0, min(settings.DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES, 30) - used["pages"]
-        ),
+        "companies": max(0, company_limit - used["companies"]),
+        "pages": max(0, page_limit - used["pages"]),
         "http_requests": max(
             0,
-            min(settings.DISCOVERY_PILOT_MAX_HTTP_REQUESTS, 30) - used["http_requests"],
+            http_limit - used["http_requests"],
         ),
-        "candidates": max(
-            0, min(settings.DISCOVERY_PILOT_MAX_CANDIDATES, 15) - used["candidates"]
-        ),
+        "candidates": max(0, candidate_limit - used["candidates"]),
     }
     required_company_count = max(1, required_company_count)
-    required_http_requests = required_company_count * 2
+    required_http_requests = (
+        required_company_count * 2
+        if required_http_requests is None
+        else required_http_requests
+    )
     add(
         "Persistent pilot quota",
         (
@@ -300,7 +337,7 @@ def s2p06_website_pilot_preflight(
         )
 
     return {
-        "ready": all(item["ok"] for item in checks),
+        "ready": all(item["ok"] or item.get("skipped", False) for item in checks),
         "checks": checks,
         "domains": [
             {

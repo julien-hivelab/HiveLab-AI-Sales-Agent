@@ -483,7 +483,14 @@ class BceOpenDataCompanySource:
         return matches[0]
 
     @classmethod
-    def _iter_rows(cls, archive: ZipFile, filename: str):
+    def _iter_rows(
+        cls,
+        archive: ZipFile,
+        filename: str,
+        *,
+        selected: set[str] | None = None,
+        number_column: str = "EntityNumber",
+    ):
         member = cls._find_member(archive, filename)
         try:
             with TextIOWrapper(
@@ -505,6 +512,11 @@ class BceOpenDataCompanySource:
                         raise BceCsvFormatError(
                             f"Malformed row in official BCE file {filename}."
                         )
+                    if (
+                        selected is not None
+                        and _digits_only(row[number_column]) not in selected
+                    ):
+                        continue
                     yield {
                         key: _clean(value or "")
                         for key, value in row.items()
@@ -537,7 +549,12 @@ class BceOpenDataCompanySource:
         websites: dict[str, set[str]] = {}
 
         with ZipFile(self.file.path) as archive:
-            for row in self._iter_rows(archive, "enterprise.csv"):
+            for row in self._iter_rows(
+                archive,
+                "enterprise.csv",
+                selected=requested,
+                number_column="EnterpriseNumber",
+            ):
                 number = _digits_only(row["EnterpriseNumber"])
                 if number not in requested:
                     continue
@@ -559,7 +576,9 @@ class BceOpenDataCompanySource:
                 if row["TypeOfEnterprise"] == "2" and row["Status"] == "AC"
             }
 
-            for row in self._iter_rows(archive, "denomination.csv"):
+            for row in self._iter_rows(
+                archive, "denomination.csv", selected=legal_entities
+            ):
                 number = _digits_only(row["EntityNumber"])
                 if (
                     number in legal_entities
@@ -568,7 +587,7 @@ class BceOpenDataCompanySource:
                 ):
                     denominations.setdefault(number, row["Denomination"])
 
-            for row in self._iter_rows(archive, "address.csv"):
+            for row in self._iter_rows(archive, "address.csv", selected=legal_entities):
                 number = _digits_only(row["EntityNumber"])
                 if (
                     number not in legal_entities
@@ -583,7 +602,9 @@ class BceOpenDataCompanySource:
                     )
                 addresses[number] = row
 
-            for row in self._iter_rows(archive, "activity.csv"):
+            for row in self._iter_rows(
+                archive, "activity.csv", selected=legal_entities
+            ):
                 number = _digits_only(row["EntityNumber"])
                 if number not in legal_entities or row["Classification"] != "MAIN":
                     continue
@@ -595,7 +616,7 @@ class BceOpenDataCompanySource:
                     ) from exc
                 activities.setdefault(number, []).append((version, row["NaceCode"]))
 
-            for row in self._iter_rows(archive, "contact.csv"):
+            for row in self._iter_rows(archive, "contact.csv", selected=legal_entities):
                 number = _digits_only(row["EntityNumber"])
                 if (
                     number in legal_entities

@@ -3,6 +3,7 @@ services:
     build:
       context: ..
       dockerfile: infrastructure/Dockerfile.backend
+      target: runtime
     command: sh -c "python manage.py migrate && python manage.py runserver 0.0.0.0:8000"
     env_file:
       - ../.env
@@ -33,6 +34,7 @@ services:
       DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED: "${DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED:-false}"
       WEBSITE_ENRICHMENT_ALLOWED_DOMAINS: ${WEBSITE_ENRICHMENT_ALLOWED_DOMAINS:-}
       WEBSITE_TERMS_APPROVAL_REFERENCES: ${WEBSITE_TERMS_APPROVAL_REFERENCES:-}
+      WEBSITE_AUTO_DOMAIN_ADMISSION_POLICY_REFERENCE: ${WEBSITE_AUTO_DOMAIN_ADMISSION_POLICY_REFERENCE:-}
     ports:
       - "8000:8000"
     depends_on:
@@ -82,6 +84,7 @@ services:
     build:
       context: ..
       dockerfile: infrastructure/Dockerfile.backend
+      target: runtime
     command: sh -c 'celery -A config worker --loglevel=INFO --queues="$${DISCOVERY_WORKER_QUEUES}" --concurrency=2'
     env_file:
       - ../.env
@@ -89,6 +92,8 @@ services:
       DB_ENGINE: postgresql
       POSTGRES_HOST: postgres
       DISCOVERY_WORKER_QUEUES: discovery,research
+      LLM_PROVIDER: "${LLM_PROVIDER:-ollama}"
+      LLM_MODEL: "${LLM_MODEL:-qwen3.6:latest}"
       WEB_SEARCH_ENABLED: "false"
       WEB_SEARCH_PROVIDER: simulated
       WEB_SEARCH_MAX_QUERIES: "6"
@@ -113,11 +118,84 @@ services:
       DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED: "${DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED:-false}"
       WEBSITE_ENRICHMENT_ALLOWED_DOMAINS: ${WEBSITE_ENRICHMENT_ALLOWED_DOMAINS:-}
       WEBSITE_TERMS_APPROVAL_REFERENCES: ${WEBSITE_TERMS_APPROVAL_REFERENCES:-}
+      WEBSITE_AUTO_DOMAIN_ADMISSION_POLICY_REFERENCE: ${WEBSITE_AUTO_DOMAIN_ADMISSION_POLICY_REFERENCE:-}
+    volumes:
+      - "${BCE_ARCHIVE_HOST_PATH:-../KboOpenData_0555_2026_11_25_Full.zip}:/data/bce.zip:ro"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
 
+  test:
+    profiles:
+      - test
+    build:
+      context: ..
+      dockerfile: infrastructure/Dockerfile.backend
+      target: test
+    command: ["pytest", "apps/tests"]
+    env_file:
+      - ../.env
+    environment:
+      DB_ENGINE: postgresql
+      POSTGRES_HOST: postgres
+      DJANGO_SETTINGS_MODULE: config.settings.development
+      LLM_PROVIDER: mock
+    volumes:
+      - ../backend:/app/backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  api-dev:
+    profiles:
+      - frontend
+    image: hivelab-sales-agent-api
+    build:
+      context: ..
+      dockerfile: infrastructure/Dockerfile.backend
+      target: runtime
+    command: python manage.py runserver 0.0.0.0:8000
+    env_file:
+      - ../.env
+    environment:
+      DB_ENGINE: postgresql
+      POSTGRES_HOST: postgres
+      DJANGO_SETTINGS_MODULE: config.settings.development
+      WEB_SEARCH_ENABLED: "false"
+      WEBSITE_ENRICHMENT_ENABLED: "false"
+      WEBSITE_RECURSIVE_CRAWL_ENABLED: "false"
+      DISCOVERY_ORIGINAL_PAGE_FETCH_ENABLED: "false"
+      LLM_PROVIDER: mock
+    volumes:
+      - ../backend:/app/backend
+    ports:
+      - "127.0.0.1:8001:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  frontend:
+    profiles:
+      - frontend
+    image: node:22-alpine
+    working_dir: /app
+    command: sh -c "npm ci --no-audit --no-fund && npm run dev"
+    environment:
+      VITE_API_PROXY_TARGET: http://api-dev:8000
+    ports:
+      - "127.0.0.1:5173:5173"
+    volumes:
+      - ../frontend:/app
+      - frontend_node_modules:/app/node_modules
+    depends_on:
+      - api-dev
+
 volumes:
   postgres_data:
+  frontend_node_modules:

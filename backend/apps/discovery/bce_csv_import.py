@@ -54,7 +54,10 @@ class BceCsvImportService:
         limit: int | None = None,
         dry_run: bool = False,
         resume: bool = False,
+        local_prototype: bool = False,
     ) -> tuple[AgentRun, dict[str, Any]]:
+        if local_prototype and not settings.DEBUG:
+            raise BceCsvError("Local prototype import is allowed only in DEBUG mode.")
         max_companies = settings.DISCOVERY_MAX_COMPANIES
         if source_format == BCE_OPEN_DATA_FORMAT:
             max_companies = min(max_companies, settings.DISCOVERY_PILOT_MAX_COMPANIES)
@@ -86,7 +89,8 @@ class BceCsvImportService:
                 BCE_RETENTION_CATEGORIES,
             )
             if source_format == BCE_OPEN_DATA_FORMAT:
-                require_bce_open_data_reuse_approval()
+                if not local_prototype:
+                    require_bce_open_data_reuse_approval()
         run_input = {
             "source_file_id": source.file.source_file_id,
             "source_date": source.file.source_date.isoformat(),
@@ -98,6 +102,7 @@ class BceCsvImportService:
             "limit": limit,
             "regions": sorted(region.value for region in TARGET_REGIONS),
             "dry_run": dry_run,
+            "local_prototype": local_prototype,
             "enterprise_numbers": list(getattr(source, "enterprise_numbers", ())),
             "postal_code_regions_sha256": _region_mapping_hash(postal_code_regions),
         }

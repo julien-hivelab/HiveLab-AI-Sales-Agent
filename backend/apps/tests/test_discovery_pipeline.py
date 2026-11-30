@@ -10,10 +10,22 @@ from apps.audit.orchestration import new_run_state
 from apps.campaigns.models import Campaign
 from apps.companies.models import Company
 from apps.discovery.discovery_pipeline import DiscoveryPipelineService
-from apps.discovery.models import DataSource, DiscoveryCandidate, SourceRecord
+from apps.discovery.models import (
+    DataSource,
+    DiscoveryCandidate,
+    SourceRecord,
+    WebsitePilotBudget,
+)
+from apps.discovery.opportunities import assess_commercial_potential
+from apps.discovery.pilot_limits import (
+    PilotLimitReached,
+    reserve_enrichment_http_request,
+    reserve_enrichment_page,
+)
 from apps.discovery.retention import SourceRetentionError
 from apps.discovery.safe_http import HttpPageResponse
 from apps.discovery.schemas import (
+    CandidateCompany,
     DiscoveryLanguage,
     DiscoveryRegion,
     ProviderPage,
@@ -131,6 +143,16 @@ def _setup_campaigns():
 
 
 class DiscoveryPipelineTests(TransactionTestCase):
+    def test_passenger_transport_is_not_misclassified_as_target_logistics(self):
+        passenger_transport = assess_commercial_potential(["49.310"], ())
+        parking = assess_commercial_potential(["52.210"], ())
+        freight_logistics = assess_commercial_potential(["52.100"], ())
+
+        self.assertEqual(passenger_transport.campaign_scores["industry"], 0)
+        self.assertEqual(passenger_transport.score, 0)
+        self.assertEqual(parking.campaign_scores["industry"], 0)
+        self.assertEqual(freight_logistics.campaign_scores["industry"], 65)
+
     def test_pipeline_uses_original_pages_and_creates_reviewable_candidates(self):
         _setup_campaigns()
         run = _run()
@@ -351,6 +373,378 @@ class DiscoveryPipelineTests(TransactionTestCase):
         self.assertEqual(provider.calls, 0)
         self.assertEqual(DiscoveryCandidate.objects.count(), 0)
         self.assertEqual(SourceRecord.objects.count(), 0)
+
+    def test_pipeline_crawls_three_prioritized_pages_and_explains_potential(self):
+        _setup_campaigns()
+        run = _run()
+        Company.objects.create(
+            name="Retail Demo",
+            enterprise_number="0123456749",
+            domain="retailer.example.test",
+            website="https://retailer.example.test/",
+            region="wallonia",
+            nace_codes=["47.710"],
+        )
+        query = _query("retail", "first")
+        homepage = "https://retailer.example.test/"
+        products = "https://retailer.example.test/services"
+        news = "https://retailer.example.test/news/opening"
+        more = "https://retailer.example.test/about"
+        provider = FixtureSearchProvider(
+            {query.query: [_result(homepage, "retail", 60)]}
+        )
+        website_client = FixtureWebsiteClient(
+            {
+                homepage: _html(
+                    "Retail Demo",
+                    '<a href="/news/opening">News</a><a href="/services">Services</a>',
+                ),
+                products: _html(
+                    "Retail Demo",
+                    "<p>We manage POS and inventory for multiple stores "
+                    "in Wallonia.</p>"
+                    '<a href="/about">About</a>',
+                ),
+                news: _html(
+                    "Retail Demo",
+                    "<p>We are opening a new store next month in Wallonia.</p>",
+                ),
+                more: _html("Retail Demo", "<p>About our company.</p>"),
+            }
+        )
+
+        with override_settings(WEBSITE_RECURSIVE_CRAWL_ENABLED=True):
+            report = DiscoveryPipelineService().run(
+                agent_run=run,
+                campaigns=["retail"],
+                regions=[DiscoveryRegion.WALLONIA],
+                provider=provider,
+                website_client=website_client,
+                simulation=True,
+                query_plan=[query],
+                selected_companies=[
+                    CandidateCompany(
+                        external_id="bce:0123456749",
+                        name="Retail Demo",
+                        enterprise_number="0123456749",
+                        domain="retailer.example.test",
+                        website=homepage,
+                        region=DiscoveryRegion.WALLONIA,
+                        active=True,
+                        nace_codes=["47.710"],
+                        provenance=SourceProvenance(
+                            source_key="bce-csv",
+                            external_id="bce:0123456749",
+                            url=homepage,
+                            retrieved_at=datetime(2026, 3, 10, tzinfo=UTC),
+                        ),
+                    )
+                ],
+            )
+
+        self.assertEqual(report.stats["pages_attempted"], 3)
+        self.assertEqual(report.stats["pages_fetched"], 3)
+        self.assertEqual(report.stats["http_requests_consumed"], 4)
+        diagnostic = report.company_diagnostics[0]
+        self.assertEqual(diagnostic["enterprise_number"], "0123456749")
+        self.assertEqual(diagnostic["pages_consulted"], 3)
+        self.assertEqual(
+            [page["url"] for page in diagnostic["pages"]],
+            [homepage, products, news],
+        )
+        self.assertEqual(
+            diagnostic["commercial_potential"]["score"],
+            90,
+        )
+        self.assertFalse(
+            diagnostic["commercial_potential"]["purchase_intent_confirmed"]
+        )
+        self.assertEqual(
+            diagnostic["opportunity_signals"][0]["opportunity_type"],
+            "retail_store_opening",
+        )
+        self.assertIn(
+            {
+                "url": "https://retailer.example.test/robots.txt",
+                "http_status": 404,
+                "redirects": 0,
+            },
+            diagnostic["pages"][0]["related_http_responses"],
+        )
+        self.assertNotIn("<html", str(diagnostic).casefold())
+
+    def test_crawl_skips_redirect_destination_and_shopping_utility_pages(self):
+        _setup_campaigns()
+        run = _run()
+        start = "https://www.retailer.example.test/"
+        final = "https://retailer.example.test/"
+        services = "https://retailer.example.test/services"
+        news = "https://retailer.example.test/news"
+        query = _query("retail", "first")
+        provider = FixtureSearchProvider({query.query: [_result(start, "retail", 61)]})
+
+        class RedirectingClient(FixtureWebsiteClient):
+            def get(self, url, *, authorize_url=None):
+                if url == start:
+                    self.requests_made += 1
+                    return HttpPageResponse(
+                        url=final,
+                        status_code=200,
+                        headers={"content-type": "text/html"},
+                        body=_html(
+                            "Retail Demo",
+                            '<a href="/">Home</a><a href="/shop/cart">Cart</a>'
+                            '<a href="/shop/wishlist">Wishlist</a>'
+                            '<a href="/wp-login.php">Login</a>'
+                            '<a href="/mon-compte-2/">Account</a>'
+                            '<a href="/files/technical.pdf">PDF</a>'
+                            '<a href="/services">Services</a><a href="/news">News</a>',
+                        ).encode(),
+                        redirects=1,
+                    )
+                return super().get(url, authorize_url=authorize_url)
+
+        client = RedirectingClient(
+            {
+                services: _html("Retail Demo", "<p>Services</p>"),
+                news: _html("Retail Demo", "<p>News</p>"),
+            }
+        )
+        with override_settings(WEBSITE_RECURSIVE_CRAWL_ENABLED=True):
+            report = DiscoveryPipelineService().run(
+                agent_run=run,
+                campaigns=["retail"],
+                regions=[DiscoveryRegion.WALLONIA],
+                provider=provider,
+                website_client=client,
+                simulation=True,
+                query_plan=[query],
+            )
+        pages = report.company_diagnostics[0]["pages"]
+        self.assertEqual([page["url"] for page in pages], [start, services, news])
+
+    def test_selected_bce_number_is_not_replaced_by_conflicting_page_number(self):
+        _setup_campaigns()
+        run = _run()
+        homepage = "https://retailer.example.test/"
+        Company.objects.create(
+            name="Retail Demo",
+            enterprise_number="0403962636",
+            domain="retailer.example.test",
+            region="wallonia",
+        )
+        selected = CandidateCompany(
+            external_id="bce:0403962636",
+            name="Retail Demo",
+            enterprise_number="0403962636",
+            domain="retailer.example.test",
+            website=homepage,
+            region=DiscoveryRegion.WALLONIA,
+            active=True,
+            nace_codes=["47710"],
+            provenance=SourceProvenance(
+                source_key="bce-csv",
+                external_id="bce:0403962636",
+                url=homepage,
+                retrieved_at=datetime(2026, 3, 10, tzinfo=UTC),
+            ),
+        )
+        query = _query("retail", "first")
+        report = DiscoveryPipelineService().run(
+            agent_run=run,
+            campaigns=["retail"],
+            regions=[DiscoveryRegion.WALLONIA],
+            provider=FixtureSearchProvider(
+                {query.query: [_result(homepage, "retail", 62)]}
+            ),
+            website_client=FixtureWebsiteClient(
+                {homepage: _html("Retail Demo", "<p>BCE 0407.234.407</p>")}
+            ),
+            simulation=True,
+            query_plan=[query],
+            selected_companies=[selected],
+        )
+        diagnostic = report.company_diagnostics[0]
+        identity = diagnostic["pages"][0]["identity"]
+        self.assertEqual(diagnostic["enterprise_number"], "0403962636")
+        self.assertEqual(identity["page_enterprise_number"], "0407234407")
+        self.assertTrue(identity["bce_conflict"])
+        self.assertEqual(identity["failure_reason"], "bce_identity_conflict")
+
+    def test_s2p09_http_budget_is_isolated_and_stops_before_request_61(self):
+        run = _run()
+        with override_settings(
+            DISCOVERY_PILOT_MAX_HTTP_REQUESTS=60,
+            DISCOVERY_PILOT_MAX_COMPANIES=10,
+            DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES=30,
+            DISCOVERY_PILOT_MAX_PAGES_PER_COMPANY=3,
+        ):
+            for _ in range(60):
+                reserve_enrichment_http_request(
+                    run,
+                    global_pilot=True,
+                    budget_key=WebsitePilotBudget.Key.S2_P09,
+                )
+            for _ in range(3):
+                reserve_enrichment_page(
+                    run,
+                    company_key="bce:0123456749",
+                    global_pilot=True,
+                    budget_key=WebsitePilotBudget.Key.S2_P09,
+                )
+            with self.assertRaisesRegex(PilotLimitReached, "HTTP request limit"):
+                reserve_enrichment_http_request(
+                    run,
+                    global_pilot=True,
+                    budget_key=WebsitePilotBudget.Key.S2_P09,
+                )
+            with self.assertRaisesRegex(PilotLimitReached, "page limit reached"):
+                reserve_enrichment_page(
+                    run,
+                    company_key="bce:0123456749",
+                    global_pilot=True,
+                    budget_key=WebsitePilotBudget.Key.S2_P09,
+                )
+            for index in range(2, 11):
+                reserve_enrichment_page(
+                    run,
+                    company_key=f"bce:company-{index}",
+                    global_pilot=True,
+                    budget_key=WebsitePilotBudget.Key.S2_P09,
+                )
+            with self.assertRaisesRegex(PilotLimitReached, "company limit reached"):
+                reserve_enrichment_page(
+                    run,
+                    company_key="bce:company-11",
+                    global_pilot=True,
+                    budget_key=WebsitePilotBudget.Key.S2_P09,
+                )
+
+        p09_budget = WebsitePilotBudget.objects.get(pk=WebsitePilotBudget.Key.S2_P09)
+        self.assertEqual(p09_budget.http_requests_attempted, 60)
+        self.assertEqual(p09_budget.companies_attempted, 10)
+        self.assertEqual(p09_budget.pages_attempted, 12)
+        self.assertFalse(
+            WebsitePilotBudget.objects.filter(pk=WebsitePilotBudget.Key.S2_P06).exists()
+        )
+
+    def test_s2p12_budget_enforces_its_own_limits_across_runs(self):
+        run = _run()
+        with override_settings(
+            DISCOVERY_PILOT_MAX_HTTP_REQUESTS=60,
+            DISCOVERY_PILOT_MAX_COMPANIES=10,
+            DISCOVERY_PILOT_MAX_ENRICHMENT_PAGES=30,
+            DISCOVERY_PILOT_MAX_PAGES_PER_COMPANY=3,
+        ):
+            for index in range(5):
+                for _ in range(3):
+                    reserve_enrichment_page(
+                        run,
+                        company_key=f"bce:company-{index}",
+                        global_pilot=True,
+                        budget_key=WebsitePilotBudget.Key.S2_P12,
+                    )
+            with self.assertRaises(PilotLimitReached):
+                reserve_enrichment_page(
+                    _run(),
+                    company_key="bce:company-6",
+                    global_pilot=True,
+                    budget_key=WebsitePilotBudget.Key.S2_P12,
+                )
+            for _ in range(30):
+                reserve_enrichment_http_request(
+                    run, global_pilot=True, budget_key=WebsitePilotBudget.Key.S2_P12
+                )
+            with self.assertRaises(PilotLimitReached):
+                reserve_enrichment_http_request(
+                    _run(), global_pilot=True, budget_key=WebsitePilotBudget.Key.S2_P12
+                )
+        self.assertFalse(
+            WebsitePilotBudget.objects.filter(pk=WebsitePilotBudget.Key.S2_P09).exists()
+        )
+
+    def test_s2p13_has_three_isolated_sixty_request_budgets(self):
+        run = _run()
+        keys = (
+            WebsitePilotBudget.Key.S2_P13_RETAIL,
+            WebsitePilotBudget.Key.S2_P13_WHOLESALE,
+            WebsitePilotBudget.Key.S2_P13_INDUSTRY,
+        )
+        with override_settings(DISCOVERY_PILOT_MAX_HTTP_REQUESTS=60):
+            for key in keys:
+                segment_run = _run()
+                for _ in range(60):
+                    reserve_enrichment_http_request(
+                        segment_run, global_pilot=True, budget_key=key
+                    )
+                with self.assertRaises(PilotLimitReached):
+                    reserve_enrichment_http_request(
+                        run, global_pilot=True, budget_key=key
+                    )
+        self.assertEqual(
+            sum(
+                WebsitePilotBudget.objects.filter(pk__in=keys).values_list(
+                    "http_requests_attempted", flat=True
+                )
+            ),
+            180,
+        )
+        self.assertFalse(
+            WebsitePilotBudget.objects.filter(pk=WebsitePilotBudget.Key.S2_P09).exists()
+        )
+
+    def test_s2p18_budget_limits_are_shared_across_runs(self):
+        key = WebsitePilotBudget.Key.S2_P18
+        budget = WebsitePilotBudget.objects.create(
+            key=key,
+            companies_attempted=99,
+            pages_attempted=298,
+            http_requests_attempted=599,
+        )
+        run = _run()
+        reserve_enrichment_page(
+            run, company_key="bce:last", global_pilot=True, budget_key=key
+        )
+        reserve_enrichment_page(
+            run, company_key="bce:last", global_pilot=True, budget_key=key
+        )
+        reserve_enrichment_http_request(run, global_pilot=True, budget_key=key)
+        with self.assertRaises(PilotLimitReached):
+            reserve_enrichment_page(
+                _run(), company_key="bce:too-many", global_pilot=True, budget_key=key
+            )
+        with self.assertRaises(PilotLimitReached):
+            reserve_enrichment_http_request(_run(), global_pilot=True, budget_key=key)
+        budget.refresh_from_db()
+        self.assertEqual(
+            (
+                budget.companies_attempted,
+                budget.pages_attempted,
+                budget.http_requests_attempted,
+            ),
+            (100, 300, 600),
+        )
+
+    def test_s2p18_keeps_per_company_and_per_run_caps(self):
+        key = WebsitePilotBudget.Key.S2_P18
+        run = _run()
+        with override_settings(
+            DISCOVERY_PILOT_MAX_HTTP_REQUESTS=2,
+            DISCOVERY_PILOT_MAX_PAGES_PER_COMPANY=3,
+        ):
+            for _ in range(3):
+                reserve_enrichment_page(
+                    run, company_key="bce:one", global_pilot=True, budget_key=key
+                )
+            with self.assertRaises(PilotLimitReached):
+                reserve_enrichment_page(
+                    _run(), company_key="bce:one", global_pilot=True, budget_key=key
+                )
+            for _ in range(2):
+                reserve_enrichment_http_request(run, global_pilot=True, budget_key=key)
+            with self.assertRaises(PilotLimitReached):
+                reserve_enrichment_http_request(run, global_pilot=True, budget_key=key)
+            reserve_enrichment_http_request(_run(), global_pilot=True, budget_key=key)
 
     def test_pipeline_stops_at_fifteen_candidates(self):
         _setup_campaigns()

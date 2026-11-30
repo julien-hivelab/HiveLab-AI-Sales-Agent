@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "solutions": {
+    "erp_crm": "Odoo ERP / CRM: accounting, sales, purchasing, inventory, production, projects, services and process automation",
+    "odoo_migration": "Odoo migration",
+    "custom_odoo": "Custom Odoo development",
+    "retail_pos": "Retail point of sale",
+    "ecommerce": "E-commerce",
+    "multistore": "Multi-store management",
+    "rfid_uhf": "UHF RFID",
+    "rfid_hf_pjm": "HF / PJM RFID",
+    "identification": "Product and asset identification",
+    "android_mobile": "Android mobile terminals and workflows",
+    "barcodes": "Barcode readers and workflows",
+    "scales_printers": "Scales and printers",
+    "electronic_labels": "Electronic shelf labels",
+    "iot_box_peripherals": "IoT Box and peripheral integration",
+    "production": "Production workflows",
+    "logistics": "Logistics workflows",
+    "warehouse": "Warehouse workflows"
+  },
+  "campaigns": {
+    "odoo": {
+      "label": "Odoo",
+      "solution_ids": [
+        "erp_crm",
+        "odoo_migration",
+        "custom_odoo",
+        "rfid_uhf",
+        "rfid_hf_pjm",
+        "identification",
+        "android_mobile",
+        "barcodes",
+        "scales_printers",
+        "iot_box_peripherals",
+        "production",
+        "logistics",
+        "warehouse"
+      ]
+    },
+    "retail": {
+      "label": "Retail",
+      "solution_ids": [
+        "erp_crm",
+        "odoo_migration",
+        "custom_odoo",
+        "retail_pos",
+        "ecommerce",
+        "multistore",
+        "rfid_uhf",
+        "rfid_hf_pjm",
+        "identification",
+        "android_mobile",
+        "barcodes",
+        "scales_printers",
+        "electronic_labels",
+        "iot_box_peripherals",
+        "warehouse"
+      ]
+    },
+    "industry": {
+      "label": "Industry",
+      "solution_ids": [
+        "erp_crm",
+        "odoo_migration",
+        "custom_odoo",
+        "rfid_uhf",
+        "rfid_hf_pjm",
+        "identification",
+        "android_mobile",
+        "barcodes",
+        "scales_printers",
+        "iot_box_peripherals",
+        "production",
+        "logistics",
+        "warehouse"
+      ]
+    }
+  }
+}
